@@ -11,9 +11,8 @@
 --     零 C 库/ffi 依赖，跨 Lua 5.1/5.3/LuaJIT 与所有设备一致，且内存有界。
 --   * 解析 word/document.xml：逐段（<w:p>）提取文本，并通过 <w:pStyle w:val> / <w:outlineLvl w:val>
 --     判定该段是否为“标题”及其层级（Heading1 -> 1，Heading2 -> 2 …），从而天然支持多级目录。
---   * v2.1.7 流式管道：document.xml 走「解压即解析」——inflate.raw_stream 每产出一块就喂给
---     make_stream_parser，凑成 <w:p> 即 emit 段落并丢弃源文本，避免 2.8MB 全文 + 7000+ 段落表
---     同时驻留的瞬时内存尖峰（真机高基线堆下叠加触发 OOM）。parse_document_xml 作为纯函数保留供测试。
+--   * 流式管道：document.xml「解压即解析」——inflate.raw_stream 每产出一块喂给 make_stream_parser，
+--     凑成 <w:p> 即 emit 段落并丢弃源文本，避免全文与段落表同时驻留。parse_document_xml 纯函数供测试。
 --   * 完全不依赖任何第三方 Lua/C 库：ZIP 解析与 DEFLATE 解压都是纯 Lua 算术。
 --
 -- 对外 API：
@@ -121,13 +120,6 @@ local function find_close_tag(s, localname, i)
         end
         p = lt + 1
     end
-end
-
--- 判断从 open_idx（'<' 位置）开始的标签是否自闭合（<.../>）
-local function is_self_closing(s, open_idx)
-    local gt = s:find(">", open_idx, true)
-    if not gt then return false end
-    return s:sub(gt - 1, gt - 1) == "/"
 end
 
 ------------------------------------------------------------------------
@@ -261,11 +253,8 @@ function DocxReader.parse_document_xml(xml)
 end
 
 ------------------------------------------------------------------------
--- 增量段落解析器（v2.1.7）：把 inflate 流式输出的块喂进来，遇到完整的
--- <w:p>...</w:p> 就立刻解析并 emit，随后丢弃该段源文本。
---   目的：不再把整份 2.8MB document.xml 与 7000+ 段落表同时压在 Lua 堆上。
---   原 parse_document_xml 保留（供测试/纯函数场景），二者解析出的段落序列完全一致。
---   emit(level, text)：level 为 nil 表示正文。
+-- 增量段落解析器：把 inflate 流式输出的块喂进来，遇到完整 <w:p> 即解析 emit 并丢弃源文本。
+-- parse_document_xml 保留供测试；emit(level, text) 中 level 为 nil 表示正文。
 ------------------------------------------------------------------------
 local function make_stream_parser(emit)
     local buf = ""          -- 尚未凑成完整段落的尾部

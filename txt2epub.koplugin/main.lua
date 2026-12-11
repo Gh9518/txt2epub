@@ -34,14 +34,10 @@ local TXT2EPUB = WidgetContainer:extend{
 ------------------------------------------------------------------------
 -- 初始化：注册到阅读器主菜单
 ------------------------------------------------------------------------
-------------------------------------------------------------------------
--- 排版预览会话（v3.0.0）
--- 预览通过 self.ui:switchDocument() 打开，会关闭当前书籍并重建 ReaderUI / 插件实例，
--- 因此"预览前的原书路径"与"会话标记"必须存在全局设置里，跨实例重建保持。
+-- 排版预览会话：预览经 switchDocument 打开会重建 ReaderUI/插件实例，故会话状态存全局设置。
 --   txt2epub_preview_src    : 触发预览时正在读的原书绝对路径
---   txt2epub_preview_pending: true 表示"存在一个预览会话，退出预览时需询问是否转换原书"
--- 只有当用户退出的是"预览文件"本身时才弹询问；切换预览时关闭原书的那次 CloseDocument
--- 会因当前文件 != 预览路径而被忽略，不会误触发。
+--   txt2epub_preview_pending: true 表示存在预览会话，退出预览时询问是否转换原书
+-- 仅当用户退出的是预览文件本身时弹询问。
 ------------------------------------------------------------------------
 local PREVIEW_SRC_KEY = "txt2epub_preview_src"
 local PREVIEW_PENDING_KEY = "txt2epub_preview_pending"
@@ -73,13 +69,8 @@ function TXT2EPUB:init()
 end
 
 -- KOReader 构建菜单时调用本函数并传入 menu_items 表。
--- v2.7.0：一级菜单两项——开始转换 / 排版设置（「目录正则」入口已删除，改用内置章节识别规则）。
---   · 排版设置 → 样式设置（默认标准 + 标准/紧凑/宽松/自定义，选「自定义」进入自定义参数，
---                        含首行缩进/缩进步长）、
---               字体设置（标题/目录/正文 + 个性设置：英文/数字）
--- 关键：必须用 sorting_hint 让框架把本插件归到对应菜单（"tools"=顶部工具菜单），
--- 绝不能手动改写内置的 menu_items.tools.sub_item_table —— 那样会破坏
--- MenuSorter:mergeAndSort 期望的结构，导致整个阅读器主菜单构建崩溃。
+-- 一级菜单两项：开始转换 / 排版设置（样式设置 + 字体设置）。
+-- 必须用 sorting_hint 归入 "tools" 菜单；切勿手动改写 menu_items.tools.sub_item_table。
 function TXT2EPUB:addToMainMenu(menu_items)
     menu_items.txt2epub = {
         text = _("TXT2EPUB"),
@@ -102,9 +93,7 @@ function TXT2EPUB:addToMainMenu(menu_items)
                     return self:gen_typeset_menu()
                 end,
             },
-            -- v2.7.0：删除「目录正则…」一级入口。章节标题识别改用内置规则；
-            -- get_pattern() 仍读取历史保存的自定义正则（若有）以兼容旧转换结果，
-            -- 但不再提供菜单入口编辑。edit_pattern/gen_regex_menu 保留供旧调用方兼容。
+            -- 章节标题识别用内置规则；edit_pattern/gen_regex_menu 保留供旧调用方兼容。
         },
     }
 end
@@ -125,7 +114,7 @@ function TXT2EPUB:gen_typeset_menu()
             end,
         },
         {
-            -- v2.8.0：排版预览——用当前设置生成迷你 EPUB 并打开，真机直观确认转换效果。
+            -- 排版预览：用当前设置生成迷你 EPUB 并打开。
             text = _("排版预览…"),
             separator = true,
             callback = function()
@@ -135,19 +124,9 @@ function TXT2EPUB:gen_typeset_menu()
     }
 end
 
--- 排版预览（v2.8.0，v2.9.0 改进输出位置）：把当前转换设置（预设 + 三类角色字体 +
--- 个性字体 + 缩进）烘焙进一份迷你 EPUB 并打开，便于在真机上确认字体/行距/段距/缩进/对齐效果。
--- 设计要点：
---   · 用 Converter.build_preview_epub 生成，与正式转换共用同一套 CSS/章节构建块，所见即所得；
---   · v2.9.0：预览文件固定写到临时目录（TMPDIR/TEMP，缺省 /tmp），文件名固定为
---     txt2epub_排版预览.epub，每次预览覆盖同一份——不在书籍目录显示、始终只占一个文件，
---     也不污染源目录/正式输出；
---   · 全程 pcall 保护，任一环节失败只弹友好提示，绝不拖崩 KOReader（低内存设备尤须稳健）；
---   · 打开用 self.ui:switchDocument(path)（KOReader 官方安全路径），并在切换前若处于菜单里先
---     onSetupShowReader，避免自定义菜单残留；无 ui 时降级为「已生成，路径」提示。
---
--- 预览 EPUB 的固定输出路径（v2.9.0）：只读环境变量，不依赖当前书籍目录。
--- 优先级 TMPDIR > TEMP > /tmp；/tmp 在 Kindle/KOReader 上恒存在且可写。
+-- 排版预览：用 Converter.build_preview_epub 生成迷你 EPUB 并打开，与正式转换共用构建块，所见即所得。
+-- 文件固定写到临时目录（TMPDIR > TEMP > /tmp），文件名固定、每次覆盖，不污染书籍目录。
+-- 全程 pcall 保护；打开用 switchDocument，无 ui 时降级为路径提示。
 function TXT2EPUB:preview_output_path()
     local dir = os.getenv("TMPDIR")
     if type(dir) ~= "string" or dir == "" then dir = os.getenv("TEMP") end
@@ -161,7 +140,7 @@ function TXT2EPUB:preview_typeset()
         UIManager:show(InfoMessage:new{ text = _("排版预览不可用：转换模块未就绪"), timeout = 3 })
         return
     end
-    -- v2.9.0：固定临时路径，每次覆盖同一文件，不在书籍目录生成预览文件
+    -- 固定临时路径，每次覆盖同一文件
     local out_path = self:preview_output_path()
 
     local ok_style, style = pcall(function() return self:get_style() end)
@@ -179,8 +158,7 @@ function TXT2EPUB:preview_typeset()
         return
     end
 
-    -- v3.0.0：在切换文档前记录"预览前的原书路径"并开启会话。
-    -- 注意：必须在 switchDocument 之前读取——否则 self.ui.document 已被换成预览文件。
+    -- 切换文档前记录原书路径并开启会话（必须在 switchDocument 之前读取）。
     local src_file = self:_current_file()
     -- 避免在预览文件里再次点预览时把"原书"记成预览文件本身
     if src_file and src_file == out_path then src_file = nil end
@@ -210,12 +188,9 @@ function TXT2EPUB:preview_typeset()
     end
 end
 
--- 文档关闭事件（v3.0.0）：检测"用户退出预览"，弹框询问是否立即转换预览前的原书。
--- KOReader 在 ReaderUI:onClose() 里派发 CloseDocument（在 closeDocument 之前），此时
--- self.ui.document.file 仍可读——据此判断关闭的是原书还是预览文件：
---   · switchDocument 打开预览时会先关闭原书 → 当前文件 = 原书 ≠ 预览路径 → 忽略（保留会话）
---   · 用户退出预览时关闭的是预览文件 → 当前文件 = 预览路径 → 清除会话、弹框询问
--- 全程 pcall 保护 + nextTick 延迟弹框（避免在 ReaderUI 销毁流程中同步弹窗导致界面异常）。
+-- 文档关闭事件：检测用户退出预览，弹框询问是否转换预览前的原书。
+-- 在 onClose 派发的 CloseDocument 里 self.ui.document.file 仍可读，据此判断关闭的是原书还是预览。
+-- 全程 pcall + nextTick 延迟弹框。
 function TXT2EPUB:onCloseDocument()
     local ok, err = pcall(function()
         local src, pending = self:_preview_session()
@@ -249,10 +224,7 @@ function TXT2EPUB:onCloseDocument()
     if not ok then self:_log("预览退出检测异常：" .. tostring(err)) end
 end
 
--- v2.6.0：原「文本规则」子菜单已取消。
---   · 章节正则 → 一级菜单「目录正则…」直接打开 edit_pattern()。
---   · 首行缩进 / 缩进步长 → 移入「排版设置 › 样式设置 › 自定义」参数菜单。
--- 保留 gen_regex_menu() 作为兼容薄封装，返回单一的正则编辑入口，便于旧调用方与测试复用。
+-- gen_regex_menu() 保留为兼容薄封装，返回正则编辑入口，供旧调用方与测试复用。
 function TXT2EPUB:gen_regex_menu()
     return {
         {
@@ -272,7 +244,7 @@ end
 --   .docx                 -> OOXML（Word 标题样式 -> 多级目录）
 --   .html/.htm/.md/.markdown -> markup.lua（<hN> / # 标题 -> 多级目录）
 --   .rtf                  -> rtf.lua（直接解析源文件，正确解码 \u 负数转义；
---                            v2.1.6 起不再走 KOReader DOM，避免乱码/截断）
+--                            直接解析源文件，不走 KOReader DOM）
 -- 其余格式（.doc/.fb2/.epub 等）走 KOReader 已打开文档的 DOM 兜底。
 local SELF_PARSE_EXT = {
     [".txt"] = true, [".docx"] = true,
@@ -342,9 +314,8 @@ function TXT2EPUB:get_pattern()
     return (p and p ~= "") and p or nil
 end
 
--- 首行缩进（v2.4.0）：真正生效的是 style.text_indent（单位 0.01em，200=缩进 2 字），
--- 它会被烘焙进 EPUB 的 style.css。旧的 txt2epub_indent（CSS 长度字符串）已失效，
--- 这里保留 get_indent() 仅为兼容旧调用方（返回 CSS 长度字符串）。
+-- 首行缩进：生效的是 style.text_indent（单位 0.01em，200=缩进 2 字），烘焙进 style.css。
+-- get_indent() 保留为兼容旧调用方。
 function TXT2EPUB:get_text_indent()
     local v = G_reader_settings and G_reader_settings:readSetting("txt2epub_text_indent")
     v = tonumber(v)
@@ -368,30 +339,52 @@ function TXT2EPUB:get_indent_step()
 end
 
 ------------------------------------------------------------------------
--- 排版预设（借鉴 txtstyle.koplugin 的“快速风格”）
---   注意：预设只在【转换时】一次性烘焙进 EPUB 的 style.css，不安装任何阅读期
---   钩子，因此不会增加 KOReader 的常驻内存 / CPU（对照 txtstyle 的持久钩子机制）。
+-- 排版预设：转换时一次性烘焙进 style.css，无常驻阅读钩子、零常驻内存开销。
+-- 当前生效的预设名即基准预设（standard/compact/relaxed）；保留本函数供旧调用方使用。
 ------------------------------------------------------------------------
--- 当前生效的预设名（默认 standard；支持自定义 custom）
 function TXT2EPUB:get_style_name()
-    local s = G_reader_settings and G_reader_settings:readSetting("txt2epub_style")
-    if s == "custom" then return "custom" end
-    if type(s) ~= "string" or not Converter.STYLE_PRESETS[s] then return "standard" end
-    return s
+    return self:get_custom_base()
 end
 
--- 当前生效的自定义参数表（仅 custom 预设使用；缺省回退到 standard）
+-- 当前生效的自定义参数表（仅 custom 预设使用；这里只存“覆盖字段”）。
 function TXT2EPUB:get_custom_style()
     local t = G_reader_settings and G_reader_settings:readSetting("txt2epub_custom_style")
     if type(t) ~= "table" then t = {} end
     return t
 end
 
--- 全局统一的字体设置键：不随排版预设切换。
--- 排版预设（紧凑/标准/宽松/自定义）只管排版参数；字体在这里统一设一次。
--- v2.3.0：role 三类 title/body/toc；v2.6.0：新增「个性字体」latin/digit（英文/数字），
---   不再单列「中文字体」——中文沿用自己的角色字体（标题用标题字体、正文用正文字体等），
---   与正文字体重复，故移除。中/英/数字三类字体默认留空，跟随所在角色字体，只有个性设置才覆盖。
+-- 自定义基于内置预设做个性化修改：txt2epub_custom_base = standard|compact|relaxed（默认 standard）。
+function TXT2EPUB:get_custom_base()
+    local b = G_reader_settings and G_reader_settings:readSetting("txt2epub_custom_base")
+    if type(b) == "string" and Converter.STYLE_PRESETS[b] then return b end
+    -- 迁移兼容：旧值存于 txt2epub_style，内置预设沿用为基准，custom 回退 standard。
+    local old = G_reader_settings and G_reader_settings:readSetting("txt2epub_style")
+    if type(old) == "string" and Converter.STYLE_PRESETS[old] then return old end
+    return "standard"
+end
+
+-- 合并基准预设 + 用户覆盖字段得到完整生效参数表；空覆盖表时结果即纯基准预设。
+function TXT2EPUB:custom_resolved()
+    local base = Converter.STYLE_PRESETS[self:get_custom_base()] or Converter.STYLE_PRESETS.standard
+    local merged = {}
+    for k, v in pairs(base) do merged[k] = v end
+    for k, v in pairs(self:get_custom_style()) do merged[k] = v end
+    return Converter.resolve_style(merged)
+end
+
+-- 重置所有微调：微调参数分散在三个持久化键中，必须全部清除才能真正回到基准预设。
+--   txt2epub_custom_style : 行高/段距/字号/字距/两端对齐等覆盖字段
+--   txt2epub_text_indent  : 首行缩进全局覆盖（独立键，最容易遗漏）
+--   txt2epub_indent_step  : 缩进步长全局覆盖（独立键，最容易遗漏）
+function TXT2EPUB:reset_all_tweaks()
+    if not G_reader_settings then return end
+    G_reader_settings:saveSetting("txt2epub_custom_style", {})
+    G_reader_settings:saveSetting("txt2epub_text_indent", nil)
+    G_reader_settings:saveSetting("txt2epub_indent_step", nil)
+end
+
+-- 字体设置键（不随排版预设切换）：role 三类 title/body/toc + 个性字体 latin/digit。
+-- 中文字体不单列（跟随所在角色字体）；三类默认留空，只有个性设置才覆盖。
 local FONT_KEYS = {
     title = "txt2epub_font_title",
     body  = "txt2epub_font_body",
@@ -416,24 +409,16 @@ function TXT2EPUB:get_fonts()
     }
 end
 
--- 解析为完整的排版参数表（合并预设 / 自定义参数 + 全局三类字体）。
--- 说明：选择的预设会被持久化保存，因此“每次转换若不修改就默认用这个模式”——
--- 选了“自定义”并调好参数后，它即成为默认排版，直到用户再次更改。
+-- 解析为完整的排版参数表（基准预设 + 微调覆盖 + 全局三类字体）。
+-- 说明：「预设」选中的基准与微调覆盖都会被持久化保存，因此每次转换默认沿用当前设置，
+-- 直到用户再次更改。没改过微调时，结果就等于纯基准预设。
 function TXT2EPUB:get_style()
-    local name = self:get_style_name()
-    local style_arg
-    if name == "custom" then
-        style_arg = self:get_custom_style()  -- 已保存的自定义参数表
-    else
-        style_arg = name
-    end
-    local style = Converter.resolve_style(style_arg)
-    -- v2.4.0：正则设置里的「首行缩进」是全局覆盖，作用于所有预设，
-    -- 烘焙进 style.css 的 p { text-indent }。nil（跟随预设）时不覆盖。
+    -- 统一模型：custom_resolved 即基准+覆盖；没改过覆盖表时结果等于纯基准预设。
+    local style = Converter.resolve_style(self:custom_resolved())
+    -- 首行缩进是全局覆盖，作用于所有预设；nil（跟随预设）时不覆盖。
     local ti = self:get_text_indent()
     if ti ~= nil then style.text_indent = ti end
-    -- 合并全局字体（v2.3.0 role 三类 + v2.6.0 个性字体 latin/digit，均与排版预设解耦）。
-    -- v2.6.0：移除 font_cjk——中文跟随所在角色字体，与正文字体重复。
+    -- 合并全局字体：role 三类 + 个性字体 latin/digit，均与排版预设解耦。
     style.font_title = self:get_font("title")
     style.font_body  = self:get_font("body")
     style.font_toc   = self:get_font("toc")
@@ -551,67 +536,50 @@ end
 local STYLE_LABELS = {
     compact = "紧凑 (Compact)",
     standard = "标准 (Standard)",
-    relaxed = "宽松大字 (Relaxed)",
+    -- 「宽松」仅改中文显示名，key 不变。
+    relaxed = "宽松 (Relaxed)",
 }
 
--- 样式设置子菜单（v2.4.0）：仅含 4 套排版预设 + 自定义参数。
--- 三类字体已独立到「字体设置…」（gen_font_settings_menu）。
--- 预设一键套用；带 checked_func 的条目点击后不关菜单，方便连试。
+-- 样式设置子菜单：第一项「预设…」（标准/紧凑/宽松）选基准；其下微调项改过则覆盖、未改沿用基准。
+-- 预设切换会清空微调覆盖；三类字体独立在「字体设置…」。
 function TXT2EPUB:gen_style_menu()
     local items = {}
-    -- 注意：循环变量不能用 `_`，否则会遮蔽文件顶部的 gettext 函数 `_`，
-    -- 导致循环体内 `_()` 调用把数字当函数（即本次“排版预设菜单崩溃”的根因）。
-    -- v2.7.0：顺序改为 标准/紧凑/宽松，标准排首位（get_style_name 默认即 standard）。
-    for _i, key in ipairs({ "standard", "compact", "relaxed" }) do
-        local label = _(STYLE_LABELS[key])
-        local this_key = key  -- 拷贝循环变量：Lua 5.1 里 for 循环变量是共享 upvalue，
-                              -- 不拷贝会导致“选任何预设都存成最后一个”
-        items[#items + 1] = {
-            text = label,
-            checked_func = function()
-                return self:get_style_name() == this_key
-            end,
-            callback = function()
-                if G_reader_settings then
-                    G_reader_settings:saveSetting("txt2epub_style", this_key)
-                end
-            end,
-        }
-    end
-    -- v2.6.0：原「自定义参数…」与「自定义」预设合并——点「自定义」即切换到 custom 预设
-    -- 并直接展开自定义参数子菜单（含首行缩进/缩进步长）。callback 与 sub_item_table_func
-    -- 都写入 custom，兼顾 KOReader TouchMenu 的两种点击路径与旧调用方/测试。
+    -- 第一项：预设（子菜单，标准/紧凑/宽松三项）。
     items[#items + 1] = {
-        text = _("自定义 (Custom)…"),
-        separator = true,
-        checked_func = function()
-            return self:get_style_name() == "custom"
+        text_func = function()
+            return _("预设（当前：") .. _(STYLE_LABELS[self:get_custom_base()]) .. _("）…")
         end,
-        callback = function()
-            if G_reader_settings then
-                G_reader_settings:saveSetting("txt2epub_style", "custom")
-            end
-        end,
-        -- 必须用 sub_item_table_func（惰性子菜单），理由见 gen_custom_menu 顶部说明。
         sub_item_table_func = function()
-            if G_reader_settings then
-                G_reader_settings:saveSetting("txt2epub_style", "custom")
+            local pitems = {}
+            for _i, key in ipairs({ "standard", "compact", "relaxed" }) do
+                local this_key = key  -- 拷贝循环变量，避免闭包共享（Lua 5.1 for 变量是共享 upvalue）
+                pitems[#pitems + 1] = {
+                    text = _(STYLE_LABELS[key]),
+                    checked_func = function()
+                        return self:get_custom_base() == this_key
+                    end,
+                    callback = function()
+                        if G_reader_settings then
+                            G_reader_settings:saveSetting("txt2epub_custom_base", this_key)
+                            -- 切换预设 = 加载该预设参数：清空微调覆盖，从干净基准出发
+                            G_reader_settings:saveSetting("txt2epub_custom_style", {})
+                        end
+                    end,
+                }
             end
-            return self:gen_custom_menu()
+            return pitems
         end,
     }
+    -- 微调项平铺到预设下方；给第一项加分隔线，与「预设」在视觉上分组。
+    local tweaks = self:gen_custom_menu()
+    if #tweaks > 0 then tweaks[1].separator = true end
+    for _, it in ipairs(tweaks) do items[#items + 1] = it end
     return items
 end
 
--- 字体设置子菜单（v2.7.0）：
---   角色三类（标题/目录/正文）+「个性设置…」子目录（英文/数字两类）。
--- 每类字体列表用 font_func 让字体名以自身字体渲染（所见即所得）。
--- ① 移除「中文字体」——中文沿用所在角色字体（标题用标题字体、正文用正文字体），与正文字体重复；
--- ② 英文/数字字体归入「个性设置…」子目录；③ 首选「默认（跟随角色字体）」：
---   标题里的数字/字母用标题字体、目录用目录字体、正文用正文字体，只有个性设置才覆盖。
--- v2.7.0：角色顺序调整为 标题/目录/正文；「个性字体…」改名「个性设置…」。
--- 个性设置作用于自解析路径（TXT/DOCX/RTF/MD/HTML）正文：拉丁字母/数字分别套用各自字体；
--- 未设置则继承所在角色字体。DOM 兜底路径保留原 HTML 不拆字。
+-- 字体设置子菜单：角色三类（标题/目录/正文）+「个性设置…」（英文/数字）。
+-- 字体列表用 font_func 以自身字体渲染，所见即所得；首选「默认」= 跟随角色字体。
+-- 个性设置作用于自解析路径正文；DOM 兜底路径保留原 HTML 不拆字。
 function TXT2EPUB:gen_font_settings_menu()
     return {
         {
@@ -655,12 +623,8 @@ function TXT2EPUB:gen_font_settings_menu()
     }
 end
 
--- 自定义参数子菜单：逐项调整排版参数并即时保存（构成可复用的“自定义预设”）。
--- 本菜单通过「排版预设 › 自定义参数…」的 sub_item_table_func 在 TouchMenu 里展开；
--- 数值参数用「预设选项列表」（sub_item_table_func）而非 InputDialog 自由输入——后者会弹出
--- 虚拟键盘，在部分设备/输入法插件（如 pinyin_enhancement）下会崩溃（crash.log 中
--- inputtext.lua 的 `added_charlist nil` 崩溃即源于此），且墨水屏上逐字输入体验差。
--- 点击选项即选、即保存，无需输入、不会崩溃、可连续修改。
+-- 微调项：逐项调整排版参数并即时保存（覆盖基准预设对应值），由 gen_style_menu 平铺到预设下方。
+-- 数值参数用选项列表而非自由输入（避免虚拟键盘在部分输入法下崩溃），点选即保存。
 function TXT2EPUB:gen_custom_menu()
     -- 数值参数项：子菜单列出可选值，checked_func 标记当前值，点击即保存。
     -- text/checked 均用实时读取（text_func / 动态 checked_func），确保改动后菜单刷新时
@@ -668,7 +632,7 @@ function TXT2EPUB:gen_custom_menu()
     local function num_item(label, field, values)
         return {
             text_func = function()
-                local v = Converter.resolve_style(self:get_custom_style())[field]
+                local v = self:custom_resolved()[field]
                 return label .. "：" .. tostring(v)
             end,
             sub_item_table_func = function()
@@ -678,7 +642,7 @@ function TXT2EPUB:gen_custom_menu()
                     items[#items + 1] = {
                         text = tostring(this_v),
                         checked_func = function()
-                            return Converter.resolve_style(self:get_custom_style())[field] == this_v
+                            return self:custom_resolved()[field] == this_v
                         end,
                         callback = function()
                             self:_save_custom_field(field, this_v)
@@ -690,12 +654,11 @@ function TXT2EPUB:gen_custom_menu()
             end,
         }
     end
-    -- v2.5.0：细化可选值——每段给出更密的梯度，便于在墨水屏上精确微调。
+    -- 每段给出较密的梯度，便于精确微调。
     local items = {
         num_item(_("行高（%）"), "line_height", { 110, 120, 130, 140, 150, 155, 165, 180, 200 }),
         num_item(_("段间距（0.01em）"), "para_spacing", { 0, 10, 20, 30, 40, 50, 60, 80 }),
-        -- v2.6.0：首行缩进、缩进步长从「文本规则」移入自定义样式，统一在此管理。
-        -- 二者为全局设置（作用于所有预设/TXT 层级识别），不是 custom 预设的私有字段。
+        -- 首行缩进、缩进步长为全局设置（作用于所有预设），在此统一管理。
         {
             text_func = function()
                 local v = self:get_text_indent()
@@ -718,45 +681,46 @@ function TXT2EPUB:gen_custom_menu()
         },
         {
             text_func = function()
-                local j = Converter.resolve_style(self:get_custom_style()).justify
+                local j = self:custom_resolved().justify
                 return _("两端对齐（当前：") .. (j and _("开") or _("关")) .. "）"
             end,
-            checked_func = function() return self:get_custom_style().justify ~= false end,
+            checked_func = function() return self:custom_resolved().justify ~= false end,
             callback = function()
                 local t = self:get_custom_style()
-                t.justify = not (t.justify ~= false)  -- 切换（默认开）
+                local cur = self:custom_resolved().justify ~= false
+                t.justify = not cur  -- 切换（默认开）
                 if G_reader_settings then
                     G_reader_settings:saveSetting("txt2epub_custom_style", t)
-                    G_reader_settings:saveSetting("txt2epub_style", "custom")
                 end
                 -- 带 checked_func，TouchMenu 点击后会自动 updateItems 刷新（含 text_func），无需手动重开
             end,
         },
+        -- 「重置」= 清除全部微调覆盖（含两个独立全局键），回到当前基准预设的纯净参数。
+        -- 带 checked_func（恒 false，不显示勾选）以确保 KOReader TouchMenu 点击后
+        -- 自动 updateItems 刷新上面各 text_func 的实时显示；不依赖 callback 是否收到 menu 实例。
         {
-            text = _("恢复自定义参数为标准值"),
+            text = _("重置为预设默认值（清除微调）"),
             separator = true,
+            checked_func = function() return false end,
             callback = function(menu_instance)
-                if G_reader_settings then
-                    G_reader_settings:saveSetting("txt2epub_custom_style", {})
-                    G_reader_settings:saveSetting("txt2epub_style", "custom")
-                end
-                -- 无 checked_func，TouchMenu 不会自动刷新；手动刷新当前菜单，更新各参数显示
+                self:reset_all_tweaks()
+                -- 兼容旧版本：若 callback 收到菜单实例，再主动刷新一次（无副作用）
                 if menu_instance and menu_instance.updateItems then
                     menu_instance:updateItems()
                 end
+                UIManager:show(InfoMessage:new{ text = _("已重置为预设默认值"), timeout = 1.5 })
             end,
         },
     }
     return items
 end
 
--- 保存单个自定义参数（并自动把当前预设切到 custom）
+-- 保存单个微调参数（直接覆盖当前基准）。
 function TXT2EPUB:_save_custom_field(field, value)
     local t = self:get_custom_style()
     t[field] = value
     if G_reader_settings then
         G_reader_settings:saveSetting("txt2epub_custom_style", t)
-        G_reader_settings:saveSetting("txt2epub_style", "custom")
     end
 end
 
@@ -774,9 +738,7 @@ function TXT2EPUB:gen_font_picker(kind)
     local key = FONT_KEYS[kind]
     local fonts = self:get_font_list()  -- { {name=家族名, display=显示名, path=路径}, ... }
     local items = {}
-    -- v2.6.0：个性字体（英文/数字）首选「默认」= 跟随所在角色字体：
-    -- 标题里的数字/字母用标题字体、目录用目录字体、正文用正文字体，只有个性设置才覆盖。
-    -- 角色字体（标题/正文/目录）的默认仍是衬线体。
+    -- 个性字体首选「默认」= 跟随所在角色字体；角色字体默认均为衬线体。
     local is_personal = (kind == "latin" or kind == "digit")
     items[#items + 1] = {
         text = is_personal and _("默认（跟随角色字体，推荐）") or _("默认（衬线体）"),
@@ -799,12 +761,7 @@ function TXT2EPUB:gen_font_picker(kind)
         }
         if ok_font and Font and font.path and font.path ~= "" then
             item.font_func = function(size)
-                -- v2.7.0 修复：KOReader 的 Font.getFace 是冒号方法
-                --   function Font:getFace(font, size, faceindex)，内部大量使用 self.fontmap /
-                --   self.faces / self:isRealBoldFont()，第一个参数 self 必须是 Font 模块表。
-                -- 旧实现 pcall(Font.getFace, font.path, size) 用点号调用，self 错位成字体路径字符串，
-                -- getFace 内部访问 self.fontmap 报错被吞 → 恒返回 nil → 字体名回退默认 face，
-                -- 即「字体设置不能根据字体预览样式」的根因。这里用冒号调用确保 self 正确。
+                -- Font:getFace 是冒号方法，必须冒号调用（self 须为 Font 模块表）。
                 local okf, face = pcall(function()
                     return Font:getFace(font.path, size or 20)
                 end)
@@ -816,8 +773,7 @@ function TXT2EPUB:gen_font_picker(kind)
     if #fonts == 0 then
         items[#items + 1] = { text = _("（未读到本地字体列表）"), enabled = false }
     end
-    -- v2.5.0：移除「预览当前字体…」「手动输入字体名…」——字体列表已用自身字体渲染，
-    -- 所见即所得，无需额外预览；手输字体名易引入 CSS 无法识别的名称，故移除。
+    -- 字体列表已用自身字体渲染，所见即所得，无需额外预览入口。
     return items
 end
 
@@ -850,8 +806,7 @@ function TXT2EPUB:preview_font(kind)
     if not (ok1 and ok2 and ok3 and ok4 and ok5 and ok6) then fallback() return end
 
     local face
-    -- v2.8.0：与 font_func 同源修复——getFace 是冒号方法，必须用冒号调用，
-    -- 否则 self 错位成路径字符串、内部访问 self.fontmap 报错被吞，预览恒失败。
+    -- getFace 是冒号方法，必须冒号调用。
     local okf, fv = pcall(function() return Font:getFace(path, 24) end)
     if okf and fv then face = fv end
     if not face then fallback() return end
@@ -911,8 +866,7 @@ function TXT2EPUB:gen_font_menu()
     return self:gen_font_picker("body")
 end
 
--- 章节标题正则的常用模板（v2.4.0）：既用于引导式下拉，也用于手动输入时的「示例」提示，
--- 确保两处文案一致。checked_func 用 get_pattern() 精确比对，点选即保存。
+-- 章节标题正则常用模板：用于下拉与手动输入的示例提示，两处文案一致；点选即保存。
 local PATTERN_TEMPLATES = {
     { _("第N章"),      "^%s*第[%d一二三四五六七八九十百千零〇]+章" },
     { _("第N回"),      "^%s*第[%d一二三四五六七八九十百千零〇]+回" },
@@ -923,8 +877,7 @@ local PATTERN_TEMPLATES = {
     { _("含“第”的章卷回部篇节"), "^第.+[章卷回部篇节]" },
 }
 
--- 引导式章节正则菜单（v2.5.0）：下拉列出常用模板，点选即保存，免除手写 Lua 模式。
--- 首项「内置默认」与末项「恢复默认正则」均走稳健识别；另有「手动输入自定义正则…」。
+-- 引导式章节正则菜单：下拉列出常用模板，点选即保存；另有手动输入入口。
 function TXT2EPUB:gen_pattern_menu()
     local items = {}
     items[#items + 1] = {
@@ -954,7 +907,7 @@ function TXT2EPUB:gen_pattern_menu()
         separator = true,
         callback = function() self:edit_pattern() end,
     }
-    -- v2.5.0：「恢复默认正则」从一级菜单合并至此，作为一键复位入口。
+    -- 「恢复默认正则」一键复位入口。
     items[#items + 1] = {
         text = _("恢复默认正则"),
         callback = function() self:reset_pattern() end,
@@ -962,8 +915,7 @@ function TXT2EPUB:gen_pattern_menu()
     return items
 end
 
--- v2.6.0：内置默认正则的代表文本。未自定义时输入框直接显示它，便于对照修改；
--- 保持原样（或留空）点「应用修改」等同于使用内置默认（多条稳健规则），不会缩窄识别。
+-- 内置默认正则的代表文本，未自定义时输入框显示它；原样/留点应用即用内置默认。
 local DEFAULT_PATTERN_DISPLAY = "^%s*第[%d一二三四五六七八九十百千零〇]+章"
 
 -- 当前正则文本：有自定义就用自定义；否则显示内置主规则（方便直接编辑）。
@@ -972,8 +924,7 @@ function TXT2EPUB:get_pattern_text()
     return (p and p ~= "") and p or DEFAULT_PATTERN_DISPLAY
 end
 
--- v2.6.0：目录正则对话框——输入框直接给出当前正则文本，下方「恢复默认 / 取消 / 应用修改」。
--- 去掉了原先的模板预选下拉（v2.4/2.5 的「预选框」）；需要别的写法直接在此编辑即可。
+-- 目录正则对话框：输入框给出当前正则文本，下方「恢复默认 / 取消 / 应用修改」。
 function TXT2EPUB:edit_pattern()
     local dialog
     dialog = InputDialog:new{
@@ -1025,11 +976,8 @@ function TXT2EPUB:reset_pattern()
     UIManager:show(InfoMessage:new{ text = _("已恢复默认正则"), timeout = 1.5 })
 end
 
--- 首行缩进引导式下拉（v2.6.0 起位于「排版设置 › 样式设置 › 自定义」内）：
--- 常用缩进值一键套用 + 手动输入数值，避免虚拟键盘逐字输入在部分设备崩溃。
--- 值为 0.01em：200 = 缩进 2 字（中文段首惯例）；0 = 不缩进。
--- 首项「跟随预设」清空全局覆盖，让各排版预设自身的 text_indent 生效。
--- 提示：此值为【全局覆盖】，作用于所有预设（紧凑/标准/宽松/自定义），不是自定义预设私有字段。
+-- 首行缩进引导式下拉：值为 0.01em（200=缩进 2 字，0=不缩进），为全局覆盖，优先级高于预设基准。
+-- 首项「跟随预设」清空全局覆盖，让各预设自身的 text_indent 生效。
 function TXT2EPUB:gen_indent_menu()
     local items = {}
     items[#items + 1] = {
@@ -1104,8 +1052,7 @@ function TXT2EPUB:edit_indent()
     UIManager:show(dialog)
 end
 
--- 缩进步长引导式下拉（v2.6.0 起位于「排版设置 › 样式设置 › 自定义」内）：
--- 常用空格数一键点选 + 手动输入，避免虚拟键盘输入；作用于 TXT 无显式标题时的层级切分。
+-- 缩进步长引导式下拉：常用空格数点选 + 手动输入；作用于 TXT 无显式标题时的层级切分。
 function TXT2EPUB:gen_indent_step_menu()
     local items = {}
     for _i, v in ipairs({ 2, 3, 4, 5, 6, 8 }) do
@@ -1563,7 +1510,7 @@ end
 function TXT2EPUB:_convert_document(doc, file)
     local doc_api = self:_build_doc_api(doc)
     local src_ext = file and self:file_ext(file) or nil
-    -- v2.1.9：标记源为 .epub（重复转换去重书名页用）
+    -- 标记源为 .epub（去重书名页用）
     doc_api.from_epub = (src_ext == ".epub")
     local base = (doc_api.title and doc_api.title ~= "") and doc_api.title
         or (file and util.basename(file):gsub("%.[^.]+$", "")) or "未命名"
@@ -1580,7 +1527,7 @@ function TXT2EPUB:_convert_document(doc, file)
 
     if file_exists(out_path) then
         if doc_api.from_epub then
-            -- v2.1.9：.epub 重复转换自动覆盖输出 xxx_epub.epub，不再弹确认框；源文件不动。
+            -- .epub 重复转换覆盖输出 xxx_epub.epub，不弹确认框、不改源文件。
             self:_log("源文件为 .epub 且输出已存在，自动覆盖：" .. out_path)
             self:_run_document(doc_api, out_path, base)
         else
@@ -1627,7 +1574,7 @@ function TXT2EPUB:_do_convert_document(doc_api, out_path, base)
         uid = "urn:uuid:" .. Converter.gen_uid(),
         modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
         title_page = true,  -- 书名页：标题单独成目录首项（真机反馈「无书名页」）
-        from_epub = doc_api.from_epub == true,  -- v2.1.9：源为 .epub 时去重旧书名页
+        from_epub = doc_api.from_epub == true,  -- 源为 .epub 时去重旧书名页
     }
     self:_log("开始由已打开文档生成 EPUB：" .. out_path)
     local build_ok, count, stats
@@ -1666,7 +1613,7 @@ function TXT2EPUB:_do_convert_document(doc_api, out_path, base)
     if sample ~= "" then
         self:_log("DOM HTML 样本（前 160 字节）：" .. sample)
     end
-    -- v2.2.1：目录诊断交给纯函数，避免有完整 TOC 时误报「未识别标题/按分片生成」。
+    -- 目录诊断交给纯函数，避免有完整 TOC 时误报。
     local toc_diag = Converter.toc_diagnostic(stats)
     if toc_diag then
         self:_log(toc_diag)
@@ -1703,8 +1650,7 @@ function TXT2EPUB:convert(file)
     end
     if not SELF_PARSE_EXT[ext] then
         -- 插件无专用解析器的格式：交给通用 DOM 流程（或提示在 KOReader 中打开）。
-        -- .epub 重复转换（v2.1.9）：不再弹确认框。转换器会剔除源 EPUB 自带的书名页，
-        -- 只保留新生成的一张，避免正文出现两个目录标题；输出另存 xxx_epub.epub，不覆盖源文件。
+        -- .epub 重复转换：不弹确认框；剔除旧书名页、只保留新封面；输出另存，不覆盖源文件。
         if doc then
             self:_convert_document(doc, file)
         else
@@ -1796,17 +1742,9 @@ function TXT2EPUB:_check_title_and_run(file, out_path, base)
 end
 
 ------------------------------------------------------------------------
--- 转换完成后询问是否立即打开（v3.1.0）
--- 所有转换入口共用：把原「✓ 转换完成」InfoMessage 升级为 ConfirmBox，
--- 点「立即阅读」直接用 self.ui:switchDocument(out_path) 打开刚生成的 EPUB，
--- 点「稍后再说」则保留原提示行为（不切文档）。这样转换即阅读，符合转换目的。
--- 要点：
---   · switchDocument 会关闭当前文档并触发 onCloseDocument；先清除预览会话标记，
---     避免任何残留会话把这次关书误判成「退出预览」而弹「转换原书」询问。
---   · 全程 pcall 保护；无阅读器实例 / 输出文件不存在 / 切换异常均降级为
---     InfoMessage 路径提示，绝不拖崩 KOReader（低内存设备尤须稳健）。
---   · detail 为各入口的差异化正文（章节数 / 按缩进切分 / 乱码提示等），
---     统一在末尾附「是否立即打开阅读？」。
+-- 转换完成后询问是否立即打开（各入口共用）：ConfirmBox 点「立即阅读」用 switchDocument 打开 EPUB。
+-- switchDocument 会触发 onCloseDocument，故先清除预览会话标记避免误判。
+-- 全程 pcall；无阅读器实例/输出不存在/切换异常均降级为路径提示。detail 为各入口差异化正文。
 ------------------------------------------------------------------------
 function TXT2EPUB:_open_converted(out_path)
     -- 关闭当前文档前先清会话：switchDocument 会派发 onCloseDocument
@@ -2076,8 +2014,7 @@ end
 -- Word(.docx) 转换入口（参照 _run，但在协程中执行、逐章 yield，避免主线程阻塞）
 ------------------------------------------------------------------------
 ------------------------------------------------------------------------
--- RTF 转换入口（v2.1.6）：插件直接解析源文件，绕开 KOReader DOM 对负数 \u 的
--- 乱码/截断问题。协程逐章 yield，错误只提示不 panic。
+-- RTF 转换入口：插件直接解析源文件（绕开 DOM 对负数 \u 的乱码），协程逐章 yield。
 ------------------------------------------------------------------------
 function TXT2EPUB:_run_rtf(file, out_path, base)
     self:_open_progress(nil, "build")
@@ -2202,7 +2139,7 @@ function TXT2EPUB:_do_convert_docx(file, out_path, base)
             -- 真机排查「目录不全 / 崩溃」时看这一行即可确认是否生效。
             on_diag = function(rst)
                 if rst.level_refined then
-                    -- v2.1.8：样式层级被压平（卷/章同为 Heading1），已按文本语义分级
+                    -- 样式层级被压平（卷/章同为 Heading1），按文本语义分级
                     self:_log(string.format(
                         "目录层级精修：已按文本「卷/章/节」重分级，调整 %d 章（原层级 %d 种 → 文本层级 %d 种），目录可折叠",
                         rst.level_changed or 0, rst.level_orig_kinds or 0, rst.level_text_kinds or 0))
