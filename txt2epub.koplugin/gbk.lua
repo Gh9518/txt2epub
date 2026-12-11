@@ -1,9 +1,7 @@
 -- gbk.lua
 -- 纯 Lua GB2312 -> UTF-8 解码（零外部依赖，真机无 iconv 时兜底）
--- 设计（v2.1.5 体积优化）：GB2312 双字节 lead 0xA1..0xF7 / trail 0xA1..0xFE 共 8178 码位，
---   每码位 2 字节 little-endian 存 Unicode 码点。码表用 base64 存储（约 21KB 字符），
---   首次使用时惰性解码为 16356 字节二进制串，避免原先 \ddd 十进制转义的 62KB 体积。
---   解码纯算术查表，无需 os.execute / iconv。
+-- 设计：GB2312 双字节 lead 0xA1..0xF7 / trail 0xA1..0xFE 共 8178 码位，每码位 2 字节存 Unicode 码点。
+-- 码表 base64 存储、首次使用时惰性解码；纯算术查表，无需 iconv。
 -- 对外 API：
 --   M.to_utf8(raw) -> utf8_string | nil   整段解码（无法解码的双字节用 U+FFFD 代替）
 --   M.decode_stream(infile, outfile) -> ok, count   流式解码到文件（内存有界）

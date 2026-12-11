@@ -6,22 +6,14 @@
 --   既没有 zlib 的 2 字节头 (0x78 0x9C)，也没有尾部 4 字节 adler32 校验。
 --   KOReader 自带的 ffi/zlib.zlib_uncompress() 只接受完整 zlib 流，喂 raw deflate 会失败。
 --
--- 【版本沿革 / 崩溃根因订正】
---   v2.1.5 曾加入 ffi+libz 快路径。v2.1.6 依据当时 crash.log 的 "ffi.load: z"→"Killed"
---   判定为 FFI ABI 冲突并移除之，加「熔断」保护（输出总量/迭代越界即报错，绝不无限 append）。
---   v2.1.7 真机第五轮反馈证明：移除 FFI 后新日志里已无 ffi.load:z，但 big_novel.docx /
---   long_chapter.docx 仍被 Killed —— FFI 并非根因。真正原因是「先把整份 document.xml
---   解压成 2.8MB 字符串、再解析成 7000+ 段落表」的瞬时内存尖峰（GC 前 ~18MB RSS），
---   叠加真机已渲染 DOM 的 28-30MB 基线堆触发 OOM。为此 v2.1.7 新增 raw_stream，
---   让 docx「解压即解析」，把最大单次分配从 2.8MB 降到 32KB。
---   v2.1.6 的纯 Lua 回归 + 熔断作为安全加固予以保留。
---   效率权衡：纯 Lua 在本机解压 2.8MB XML 约 0.4 秒，真机约数秒，稳定远重于微小速度差。
+-- 纯 Lua 实现（无 FFI），带熔断保护（输出总量/迭代越界即报错，绝不无限 append）。
+-- raw_stream 供 docx「解压即解析」，把最大单次分配降到 32KB，避免瞬时内存尖峰。
 --
 -- 对外 API：
 --   inflate.raw(data [, expected_size]) -> string | nil, err
 --     data           : 裸 deflate 字节流（ZIP 条目的压缩数据区）
 --     expected_size  : 可选，ZIP 中央目录记录的解压后大小；给定时做严格长度校验 + 熔断上界
---   inflate.raw_stream(data [, expected_size], sink) -> true | nil, err   (v2.1.7)
+--   inflate.raw_stream(data [, expected_size], sink) -> true | nil, err
 --     同 raw，但每产出一块就调用 sink(chunk_string)，不构建完整结果字符串。
 --     用于 docx 的「解压即解析」流式管道：避免 2.8MB 全文与 7000+ 段落表同时驻留
 --     造成瞬时内存尖峰（真机高基线堆下叠加触发 OOM Killed 的根因）。

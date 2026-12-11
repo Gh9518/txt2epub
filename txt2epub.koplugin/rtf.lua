@@ -3,12 +3,8 @@
 -- 「段落 + 标题层级」序列，供 converter.build_epub_from_paragraphs 烘焙成
 -- 带多级目录的 EPUB。
 --
--- 为什么需要它（真机反馈 v2.1.6）：
---   .rtf 此前走 KOReader 已打开文档的 DOM 兜底。真机 dom_sample.rtf 的
---   「第二章 远行」等标题使用 RTF 的负数 \u 转义（\u-28708? = 远 的码元拆分），
---   KOReader CreDocument 的 RTF 渲染器无法正确解析负数 \u，在该处把正文截断，
---   DOM 只返回约 968 字符 / 2 章，目录与正文严重缺失；转换成了一个空壳。
---   而 RTF 本质是纯文本标记，插件完全可以直接解析源文件：
+-- RTF 用负数 \u 转义时 KOReader DOM 渲染器会截断正文，故插件直接解析源文件。
+-- RTF 本质是纯文本标记：
 --     * \uN?  Unicode 码点（N<0 时 +65536 得到 0x8000..0xFFFF 区码点），
 --             其后紧跟的 1 个字符是 ANSI 替代符，需跳过；
 --     * \ucN  每个 \u 之后需跳过的替代字节数（默认 1）；
@@ -81,11 +77,8 @@ local function blank_ignored_groups(text)
     local i = 1
     local skip_depth = 0   -- >0 表示当前处于需丢弃组内
     local depth = 0        -- 全局组深度
-    -- v2.1.7 效率优化：原实现对「每个字节」都 out[#out+1]=text:sub(i,i)，
-    -- 2MB RTF 会生成 200 万个表项 + 200 万个单字节串，RSS 实测冲到 ~40MB，
-    -- 叠加真机 28-30MB 基线堆即 OOM。这里在遇到特殊字符（\ { }）之前用
-    -- text:sub(from,to) 整段切片，行为与逐字节完全一致，但表项数从 O(字节)
-    -- 降为 O(特殊字符数)。丢弃组内的普通段整段替换为等长空格。
+    -- 在特殊字符（\ { }）之前用 text:sub(from,to) 整段切片，避免逐字节建表项造成内存尖峰。
+    -- 丢弃组内的普通段整段替换为等长空格。
     while i <= n do
         -- 找下一个需要特殊处理的字符（反斜杠或花括号）
         local sp = text:find("[\\{}]", i)

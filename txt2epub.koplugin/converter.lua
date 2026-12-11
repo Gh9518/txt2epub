@@ -190,30 +190,6 @@ local function codepoint_to_utf8(u)
     end
 end
 
--- UTF-16（LE/BE）-> UTF-8，包含代理对处理
-local function utf16_to_utf8(raw, le)
-    local out = {}
-    local i = 1
-    local n = #raw
-    while i + 1 <= n do
-        local b1 = string.byte(raw, i)
-        local b2 = string.byte(raw, i + 1)
-        local u = le and (b1 + b2 * 256) or (b1 * 256 + b2)
-        i = i + 2
-        if u >= 0xD800 and u <= 0xDBFF and i + 1 <= n then
-            local b3 = string.byte(raw, i)
-            local b4 = string.byte(raw, i + 1)
-            local u2 = le and (b3 + b4 * 256) or (b3 * 256 + b4)
-            if u2 >= 0xDC00 and u2 <= 0xDFFF then
-                u = 0x10000 + ((u - 0xD800) * 0x400) + (u2 - 0xDC00)
-                i = i + 2
-            end
-        end
-        out[#out + 1] = codepoint_to_utf8(u)
-    end
-    return table.concat(out)
-end
-
 ------------------------------------------------------------------------
 -- 3. 编码检测与解码
 ------------------------------------------------------------------------
@@ -299,27 +275,6 @@ local function utf8_boundary(chunk)
         return i + clen - 1
     end
     return i - 1
-end
-
--- 字符串按行迭代器（已解码为整段 UTF-8 的场景：UTF-16 / GBK 解码后）
-local function string_lines(full)
-    local pos = 1
-    local done = false
-    return function()
-        if done then return nil end
-        local nl = string.find(full, "\n", pos)
-        if nl then
-            local line = string.sub(full, pos, nl - 1)
-            if string.sub(line, -1) == "\r" then line = string.sub(line, 1, -2) end
-            pos = nl + 1
-            return line
-        else
-            local line = string.sub(full, pos)
-            if string.sub(line, -1) == "\r" then line = string.sub(line, 1, -2) end
-            done = true
-            return line ~= "" and line or nil
-        end
-    end
 end
 
 -- 混合迭代器：先消费 prefix 字符串，再从 fh 分块流式读取（64KB/块）。
@@ -555,16 +510,9 @@ local function escape_html(s)
     return escape_xml(s)
 end
 
-------------------------------------------------------------------------
--- v2.6.0 个性字体：按字符类别（西文 / 数字）用 <span class> 包裹正文片段，
--- 再由 style.css 的 `.t2e-*` 规则指定各自 font-family。
---   为什么用 span + class 而非 @font-face/unicode-range：KOReader 的 crengine 对
---   unicode-range 支持不稳定，而 class 选择器 + font-family 是其可靠支持的子集。
---   纯函数：未设置任何个性字体时走快速路径，输出与旧版逐字节一致（零回归、零开销）。
---   字符分类按 UTF-8 字节：ASCII 数字 / 全角数字 → digit；ASCII 字母 → latin；
---   其余（汉字、假名、标点等）→ cjk/other，一律不包裹，继承所在角色字体。
---   中文不再单列字体（v2.6.0）：标题里的中文用标题字体、正文用正文字体，故不拆中文。
-------------------------------------------------------------------------
+-- 个性字体：按字符类别用 <span class="t2e-*"> 包裹正文片段，由 style.css 指定 font-family。
+-- 分类按 UTF-8 字节：数字→digit、ASCII 字母→latin，其余不包裹（继承角色字体）。
+-- 未设置个性字体时走快速路径，原样输出。
 local function utf8_seq_len(b)
     if b < 0x80 then return 1 end
     if b < 0xE0 then return 2 end
@@ -593,9 +541,8 @@ local function script_char_class(text, pos)
     return "cjk", last + 1
 end
 
--- 生成一段正文的 HTML（含可选的 <span class="t2e-*"> 包裹）。
+-- 生成一段正文 HTML（含可选的 <span class="t2e-*"> 包裹）。
 -- fonts: { latin=, digit= } —— 来自已 resolve 的 style；空串表示该类不启用。
--- v2.6.0：cjk 不再包裹（中文跟随角色字体），只看 latin/digit 两类个性字体。
 function Converter.markup_script_html(text, fonts)
     fonts = fonts or {}
     local flatin, fdigit = fonts.font_latin, fonts.font_digit
@@ -687,6 +634,48 @@ local function is_hard_line(line)
         or line:match("^[“\"「『]") ~= nil
 end
 
+-- 章末分隔线清理：整行只含重复符号（***/---/====/———/◆◆◆ 等，≥2 个）时
+-- 视为分隔线并丢弃（仍结束当前段落）。单字符行不判定，避免误伤正文。
+local DIVIDER_CHARS = {
+    "*", "＊", "•", "·", "●", "○", "✦", "✧", "★", "☆", "※", "◆", "◇", "■", "□",
+    "-", "－", "—", "–", "―", "─", "━", "_", "＿",
+    "=", "＝", ".", "．", "…", "~", "～", "|", "｜", "#", "＃",
+}
+local DIVIDER_CHAR_SET = {}
+for _, ch in ipairs(DIVIDER_CHARS) do DIVIDER_CHAR_SET[ch] = true end
+
+local function is_divider_space(ch)
+    if ch == " " or ch == "\t" or ch == "\r" then return true end
+    local b1, b2, b3 = ch:byte(1, 3)
+    if b1 == 0xE3 and b2 == 0x80 and b3 == 0x80 then return true end  -- U+3000 全角空格
+    if b1 == 0xC2 and b2 == 0xA0 then return true end                  -- U+00A0 不换行空格
+    return false
+end
+
+-- 判定一行是否为纯分隔线（用于章末清理）。UTF-8 安全，逐码点扫描。
+local function is_divider_line(line)
+    local t = trim(line)
+    if t == "" then return false end
+    local n, i, count = #t, 1, 0
+    while i <= n do
+        local b = t:byte(i)
+        local len = 1
+        if b >= 0xF0 then len = 4
+        elseif b >= 0xE0 then len = 3
+        elseif b >= 0xC0 then len = 2 end
+        local ch = t:sub(i, i + len - 1)
+        i = i + len
+        if is_divider_space(ch) then
+            -- 分隔字符之间的空白：跳过
+        elseif DIVIDER_CHAR_SET[ch] then
+            count = count + 1
+        else
+            return false
+        end
+    end
+    return count >= 2
+end
+
 -- 把多行合并为连贯文本：中文直接拼接（无空格），仅当英文单词跨行时在中间补一个空格。
 -- 参考 moon.koplugin 的 paragraphText 思路，避免把一行当成一段（否则段首缩进与两端对齐失效）。
 local function merge_lines(lines)
@@ -720,6 +709,9 @@ local function reflow_block(lines)
         local line = trim(raw)
         if line == "" then
             flushp()
+        elseif is_divider_line(line) then
+            -- 纯分隔线不写入正文，仅结束当前段落。
+            flushp()
         elseif is_hard_line(line) then
             flushp()
             paras[#paras + 1] = line
@@ -734,27 +726,20 @@ local function reflow_block(lines)
     return paras
 end
 
-------------------------------------------------------------------------
--- 4c. 排版预设（借鉴 txtstyle.koplugin 的“快速风格”与参数模型）
---   这些预设在【转换时】一次性烘焙进 EPUB 的 style.css，不安装任何常驻阅读
---   钩子 —— 因此【不会】增加 KOReader 的常驻内存 / CPU（对照 txtstyle 的持久
---   钩子机制，本方案在内存占用上是零增量）。
-------------------------------------------------------------------------
--- 各字段含义（与 txtstyle 对齐）：
---   line_height   : 行距 %，150 为阅读舒适基准（KOReader 默认约 1.5）
---   para_spacing  : 段落间距，单位 0.01em（值 30 = 0.3em）
---   text_indent   : 首行缩进，单位 0.01em（值 200 = 2 字宽，中文段首缩进惯例）
+-- 排版预设：转换时一次性烘焙进 style.css，无常驻阅读钩子、零常驻内存开销。
+-- 各字段含义：
+--   line_height   : 行距 %，150 为阅读舒适基准
+--   para_spacing  : 段落间距，单位 0.01em（30 = 0.3em）
+--   text_indent   : 首行缩进，单位 0.01em（200 = 2 字宽）
 --   font_scale    : 字号缩放 %，100 = 不缩放
 --   letter_spacing: 字距，单位 0.01em（0 = 不干预）
 --   justify       : 是否两端对齐
---   font_body     : 正文字体名（空 = 用 serif 衬线字体族）
---   font_title    : 标题字体名（空 = 跟随正文/默认衬线）
---   font_toc      : 目录字体名（空 = 跟随正文/默认衬线）
---   font_latin    : 西文字体（v2.6.0 个性字体，作用于正文中的拉丁字母）
---   font_digit    : 数字字体（v2.6.0 个性字体，作用于正文中的 0-9 数字）
---   font          : 兼容旧字段——正文字体的别名（v2.3.0 起正文统一用 font_body）
--- v2.3.0：字体从「全局单一」改为「预设内三类」，每个预设都带标题/正文/目录字体。
--- v2.6.0：移除 font_cjk（中文跟随角色字体）；新增按字符类别（英文/数字）的个性字体。
+--   font_body     : 正文字体名（空 = serif 衬线）
+--   font_title    : 标题字体名（空 = 跟随正文）
+--   font_toc      : 目录字体名（空 = 跟随正文）
+--   font_latin    : 西文字体（作用于正文拉丁字母）
+--   font_digit    : 数字字体（作用于正文 0-9）
+--   font          : 兼容旧字段，正文字体别名
 local function preset(line_height, para_spacing, text_indent, font_scale)
     return { line_height = line_height, para_spacing = para_spacing, text_indent = text_indent,
              font_scale = font_scale, letter_spacing = 0, justify = true,
@@ -788,7 +773,7 @@ function Converter.resolve_style(style)
     s.font_body      = type(s.font_body) == "string" and s.font_body or ""
     s.font_title     = type(s.font_title) == "string" and s.font_title or ""
     s.font_toc       = type(s.font_toc) == "string" and s.font_toc or ""
-    -- v2.6.0：个性字体（英文/数字），空串表示不启用该类覆盖、跟随所在角色字体。
+    -- 个性字体（英文/数字），空串表示不启用、跟随所在角色字体。
     s.font_latin     = type(s.font_latin) == "string" and s.font_latin or ""
     s.font_digit     = type(s.font_digit) == "string" and s.font_digit or ""
     -- 兼容：旧版只存 font（全局正文字体）。若没设 font_body 但设了 font，则 font 作为正文。
@@ -943,18 +928,10 @@ local function isNumberToken(value)
     return rest == ""
 end
 
--- 标题落盘到 nav/ncx 与 <h1> 前使用的“显示文本”清理：
---   * 去首尾空白
---   * 剥离 === / —— 等包裹符（如「=== 第4章 风起 ===」→「第4章 风起」），
---     否则目录里会出现多余的「===」（真机 title_punct.txt 反馈）。
---   * v2.1.5：把「第X章/卷/节 + 标点分隔符 + 标题」中的分隔符统一成单个空格，
---     让目录整洁有序（「第1章：开端」→「第1章 开端」，「第六卷 - 狂暴」→「第六卷 狂暴」，
---     「第5章、归途」→「第5章 归途」）。括号及其内容（（）""[]《》【】〈〉〔〕［］「」｛｝『』〖〗）
---     属于标题本身，一律保留，不视为分隔符。
--- 注意：不做 normalize_title_ws —— 保留原文里的 U+3000 全角空格，
---      与「目录文本保留原文」的既有承诺一致。
--- 分隔符：逐项列举（避免在多字节字符类里混入 UTF-8 破坏匹配）。
---   —— 特意不含任何成对括号，避免误伤「第2章（上）」这类标题。
+-- 标题落盘到 nav/ncx 与 <h1> 前的显示文本清理：去首尾空白；剥离 ===/—— 等包裹符；
+-- 把「第X章/卷/节 + 标点分隔符 + 标题」的分隔符统一为单个空格。
+-- 括号及其内容属于标题本身一律保留；分隔符不含成对括号，避免误伤「第2章（上）」。
+-- 保留原文 U+3000 全角空格，不做空白规范化。
 local TITLE_SEPS = {
     "：", ":", "、", "，", ",", "。", "·", "・",
     "－", "-", "–", "—", "~", "～", "/", "＼", "｜", "|", "　",
@@ -1167,6 +1144,101 @@ local function is_title_line(line, patterns)
         return false
     end
     return chapterTitle(t) ~= nil
+end
+
+-- 前置信息块（书名/作者/简介）识别：网文 TXT 开头的「书名：X / 作者：Y / 简介：…」
+-- 连续标签块，在切分前抽出结构化保存，使第一章从正文开始；元数据写入 OPF/封面，简介独立成页。
+-- 仅识别文件开头、第一个章节标题之前的连续标签块，不误伤正文。
+local function front_label(line)
+    local t = trim(line)
+    for _, label in ipairs({ "书名", "作者", "简介" }) do
+        if t:sub(1, #label) == label then
+            local rest = t:sub(#label + 1):match("^%s*(.-)%s*$")
+            -- 用纯字符串方式剥离冒号（全角"："是多字节，不能放进 Lua 字符类）
+            if rest:sub(1, 3) == "：" then rest = rest:sub(4)
+            elseif rest:sub(1, 1) == ":" then rest = rest:sub(2) end
+            rest = rest:match("^%s*(.-)%s*$")
+            local key = (label == "书名" and "title") or (label == "作者" and "author") or "intro"
+            if key == "intro" or rest ~= "" then return key, rest end
+        end
+    end
+    return nil
+end
+
+-- 前置块结束判定：星号/横线分隔行（如 "* * *" "***" "———"）
+local function is_front_divider(line)
+    local t = trim(line)
+    if t == "" then return false end
+    if t:match("^[%*%s]+$") and t:find("%*") then return true end
+    if t:match("^[%-%—_=%.]+$") then return true end
+    return false
+end
+
+-- 从行迭代器开头抽取前置信息块，返回 front, iter。
+-- front = { title=, author=, intro_paras={...}, found=bool }
+-- iter  ：新的行迭代器，跳过前置块（若未识别到则原样返回所有行）。
+-- 支持流式：最多窥探 MAX 行（默认 200），只缓存前置块，不整本入内存。
+function Converter.extract_front_matter(line_iter, max_lines)
+    max_lines = max_lines or 200
+    local front = { title = nil, author = nil, intro_paras = {}, found = false }
+    local buffer = {}          -- 需要交还主流程的行
+    local n = 0
+    local function nextline()
+        n = n + 1
+        return line_iter()
+    end
+    local line = nextline()
+    -- 开头的空行先缓存：后面出现标签则丢弃，否则原样交还
+    while line ~= nil and is_blank(line) and n < max_lines do
+        buffer[#buffer + 1] = line
+        line = nextline()
+    end
+    if line ~= nil and n < max_lines then
+        local k, v = front_label(line)
+        if k then
+            front.found = true
+            buffer = {}  -- 前置块之前的空行属于前置块，丢弃
+            while k and n < max_lines do
+                if k == "title" then front.title = v
+                elseif k == "author" then front.author = v
+                elseif k == "intro" then
+                    if v ~= "" then front.intro_paras[#front.intro_paras + 1] = v end
+                    -- 吞入简介续行：非空、非标签、非分隔、非章节标题
+                    line = nextline()
+                    while line ~= nil and n < max_lines and not is_blank(line)
+                          and not front_label(line) and not is_front_divider(line)
+                          and not is_title_line(line) do
+                        front.intro_paras[#front.intro_paras + 1] = trim(line)
+                        line = nextline()
+                    end
+                    break  -- 退出标签循环，line 交收尾处理
+                end
+                line = nextline()
+                if line ~= nil and n < max_lines then k, v = front_label(line) end
+            end
+            -- 收尾：丢弃前置块之后的空行与分隔行（如 "* * *"）
+            while line ~= nil and n < max_lines and (is_blank(line) or is_front_divider(line)) do
+                line = nextline()
+            end
+        end
+    end
+    if line ~= nil then buffer[#buffer + 1] = line end
+    local bi = 0
+    local function iter()
+        bi = bi + 1
+        if bi <= #buffer then return buffer[bi] end
+        return line_iter()
+    end
+    if front.found then
+        while #front.intro_paras > 0 and front.intro_paras[#front.intro_paras] == "" do
+            front.intro_paras[#front.intro_paras] = nil
+        end
+    else
+        front = { title = nil, author = nil, intro_paras = {}, found = false }
+        -- 未识别到前置块：确保开头缓存的空行按原顺序交还
+        -- （buffer 已含它们，最后追加的 line 亦在其中）
+    end
+    return front, iter
 end
 
 -- 在“内存文本”中判断是否含章节标题（供菜单交互前预检）
@@ -1426,7 +1498,7 @@ end
 -- 6. EPUB 各文件内容生成
 ------------------------------------------------------------------------
 -- 单个章节 XHTML；level 用于子层级标题的视觉区分（lv-N 类）
--- style（v2.6.0，可选）：已 resolve 的样式表，含 font_latin/font_digit；用于正文个性字体。
+-- style（可选）：已 resolve 的样式表，含 font_latin/font_digit，用于正文个性字体。
 function Converter.build_chapter_xhtml(title, paras, indent, level, style)
     indent = indent or "2em"
     level = level or 0
@@ -1444,7 +1516,6 @@ function Converter.build_chapter_xhtml(title, paras, indent, level, style)
     blocks[#blocks + 1] = '<body>'
     blocks[#blocks + 1] = '<h1 class="chapter-title' .. lv_class .. '">' .. escape_xml(title) .. '</h1>'
     -- paras 为“每行一段纯文本”的字符串数组（已做段落回流合并）
-    -- v2.5.0：按字符类别包裹 <span class="t2e-*">，实现中/英/数字分字体。
     for _, para in ipairs(paras) do
         blocks[#blocks + 1] = '<p>' .. Converter.markup_script_html(para, s) .. '</p>'
     end
@@ -1460,9 +1531,23 @@ end
 -- 以维持既有「章节数 == 目录数」断言不变）。
 ------------------------------------------------------------------------
 Converter.TITLE_PAGE_FILE = "OEBPS/title_page.xhtml"
+Converter.COVER_IMAGE_FILE = "OEBPS/cover.png"
 
-function Converter.build_title_page(book_title)
+-- 封面 PNG 渲染钩子（由 main.lua 在 KOReader 运行时注入；测试环境不注入→走 CSS 文字封面）。
+-- 签名：function(book_title, author, style) -> png二进制字符串 | nil（失败降级 CSS）
+Converter.render_cover_png = nil
+
+-- 封面页：以书名生成，居中大字 + 上下装饰线 + 副标题。
+-- use_image=true 时用 cover.png 平铺满页，否则用 CSS 整页式布局；均为固定 px、不分页。
+-- 始终保留 <h1 class="book-title">书名</h1>（图片模式下视觉隐藏，供去重识别）。
+function Converter.build_title_page(book_title, style, author, use_image)
     book_title = book_title or "未命名"
+    local s = Converter.resolve_style(style)
+    -- 标题字体由封面 CSS 的 .book-title 控制，副标题用目录字体或衬线体
+    local subtitle_font = ""
+    if s.font_toc and s.font_toc ~= "" then
+        subtitle_font = ' style="font-family: ' .. escape_attr(s.font_toc) .. ', serif;"'
+    end
     local blocks = {
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<!DOCTYPE html>',
@@ -1472,16 +1557,98 @@ function Converter.build_title_page(book_title)
         '<title>' .. escape_xml(book_title) .. '</title>',
         '<link rel="stylesheet" type="text/css" href="style.css"/>',
         '</head>',
+        '<body class="cover-body">',
+    }
+    if use_image then
+        -- 图片封面：整页一张 PNG，任意缩放不分页；书名等文字已画进 PNG。
+        -- 隐藏 h1 仅为重复转换去重保留（class="book-title" 特征）。
+        blocks[#blocks + 1] = '<div class="cover-image-frame">'
+        blocks[#blocks + 1] = '<img class="cover-image" src="cover.png" alt="' .. escape_attr(book_title) .. '"/>'
+        blocks[#blocks + 1] = '</div>'
+        blocks[#blocks + 1] = '<h1 class="book-title cover-dedup-marker">' .. escape_xml(book_title) .. '</h1>'
+    else
+        -- 整页式书封面：书名区在上、署名区在下，中间留白。
+        blocks[#blocks + 1] = '<div class="cover-frame">'
+        blocks[#blocks + 1] = '<div class="cover-top">'
+        blocks[#blocks + 1] = '<div class="cover-rule">&#9670; &#9670; &#9670;</div>'
+        blocks[#blocks + 1] = '<h1 class="book-title">' .. escape_xml(book_title) .. '</h1>'
+        blocks[#blocks + 1] = '<div class="cover-rule cover-rule-thin">&#8212;&#8212;&#8212;&#8212;&#8212;</div>'
+        blocks[#blocks + 1] = '</div>'
+        blocks[#blocks + 1] = '<div class="cover-bottom">'
+        -- 前置信息块的作者显示在封面（有则显示）。
+        if author and author ~= "" then
+            blocks[#blocks + 1] = '<p class="cover-author"' .. subtitle_font .. '>作者：' .. escape_xml(author) .. '</p>'
+        end
+        blocks[#blocks + 1] = '<p class="cover-subtitle"' .. subtitle_font .. '>TXT2EPUB &#8226; 排版精修版</p>'
+        blocks[#blocks + 1] = '</div>'
+        blocks[#blocks + 1] = '</div>'
+    end
+    blocks[#blocks + 1] = '</body>'
+    blocks[#blocks + 1] = '</html>'
+    return table.concat(blocks, "\n")
+end
+
+-- 简介独立成页：封面之后、正文之前，不进正文目录。
+Converter.INTRO_PAGE_FILE = "OEBPS/intro.xhtml"
+
+-- 正文首行缩进有两种模式：text_indent>0 时靠 CSS p{text-indent}，text_indent=0 时
+-- 靠正文段首自带的物理全角空格（此时若再叠加 CSS 缩进会变成 4 字，故设 0）。
+-- 简介原文通常没有段首空格，若 CSS 也为 0 就会顶格，与正文不一致。
+-- 判断：正文处于「物理空格缩进」模式时，给未带段首空格的简介段落补 2 个全角空格，
+--       使简介与正文用同一种缩进方式；否则保持裸 <p>，继承全局 CSS 缩进。
+local INTRO_INDENT = "\227\128\128\227\128\128"  -- 2 × U+3000 全角空格
+
+function Converter.build_intro_page(intro_paras, book_title, style)
+    book_title = book_title or "未命名"
+    local s = Converter.resolve_style(style)
+    local use_physical = (s.text_indent == 0)
+    local paras = {}
+    for _, p in ipairs(intro_paras or {}) do
+        local txt = p or ""
+        -- 已带全角空格段首缩进的段落不重复补，避免双重缩进。
+        if use_physical and not txt:match("^\227\128\128") then
+            txt = INTRO_INDENT .. txt
+        end
+        paras[#paras + 1] = '<p>' .. escape_xml(txt) .. '</p>'
+    end
+    local blocks = {
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE html>',
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="zh" xml:lang="zh">',
+        '<head>',
+        '<meta charset="UTF-8"/>',
+        '<title>' .. escape_xml("内容简介") .. '</title>',
+        '<link rel="stylesheet" type="text/css" href="style.css"/>',
+        '</head>',
         '<body>',
-        '<h1 class="book-title">' .. escape_xml(book_title) .. '</h1>',
+        '<h1 class="chapter-title">' .. escape_xml("内容简介") .. '</h1>',
+        table.concat(paras, "\n"),
         '</body>',
         '</html>',
     }
     return table.concat(blocks, "\n")
 end
 
--- 书名页专用 CSS（居中、大字号、分页），仅当开启书名页时追加。
-function Converter.build_title_page_css(style)
+-- 封面 CSS：固定 px，不随阅读器字号缩放、不分页。图片封面用 cover.png 平铺。
+-- 书名按视觉字数分档：短名更大（上限 98px）、长名递减防换行；CJK 计 1 字、ASCII 计 0.5 字。
+function Converter.cover_title_font_size(book_title)
+    if book_title == nil then return 88 end
+    local units, i, n = 0, 1, #book_title
+    while i <= n do
+        local b = book_title:byte(i)
+        if b < 0x80 then units = units + 0.5; i = i + 1
+        elseif b < 0xE0 then units = units + 0.5; i = i + 2
+        else units = units + 1; i = i + 3 end
+    end
+    if units <= 3 then return 98 end
+    if units <= 6 then return 88 end
+    if units <= 10 then return 78 end
+    if units <= 14 then return 68 end
+    if units <= 20 then return 56 end
+    return 46
+end
+
+function Converter.build_title_page_css(style, use_image, book_title)
     local s = Converter.resolve_style(style)
     local title_font
     if s.font_title and s.font_title ~= "" then
@@ -1489,16 +1656,111 @@ function Converter.build_title_page_css(style)
     else
         title_font = "  font-family: serif;\n"
     end
+    local title_size = Converter.cover_title_font_size(book_title)
+    if use_image then
+        -- 图片封面：一张固定比例 PNG 占满可视区，image 作为单块不跨页。
+        return [[
+/* 图片封面：整页一张图，任意缩放都不分页 */
+.cover-body {
+  page-break-inside: avoid;
+  page-break-after: always;
+  margin: 0;
+}
+.cover-image-frame {
+  page-break-inside: avoid;
+  text-align: center;
+  margin: 0;
+}
+.cover-image {
+  width: 100%;
+  height: auto;
+  max-height: 100%;
+  object-fit: contain;
+}
+/* 去重占位：视觉隐藏但源码保留 class="book-title" */
+.cover-dedup-marker {
+  display: none;
+}
+.book-title {
+]] .. title_font .. [[
+  display: none;
+}
+]]
+    end
+    -- CSS 文字封面：整页式书籍封面 + 全固定 px（不随字号缩放、不分页）。
+    -- 垂直布局按真机建议：书名区落在页面上部约 1/3（padding-top 撑开），
+    -- 署名区落在下部约 1/4（margin-top 推下），中间留白即书封面呼吸感。
+    -- 书名字号按字数自适应（cover_title_font_size），作者/声明固定 46px。
+    -- 全部固定 px，整块总高约 470px（<常见页高），任何字号缩放都恒定、不分页。
     return [[
-/* 书名页 */
+/* 封面页（整页式书籍封面，全固定 px，字号缩放不影响、不分页） */
+.cover-body {
+  page-break-inside: avoid;
+  page-break-after: always;
+  margin: 0;
+}
+.cover-frame {
+  page-break-inside: avoid;
+  page-break-after: avoid;
+  text-align: center;
+  /* 整页铺开：无小卡片边框，固定 padding 不随字号 */
+  width: 100%;
+  margin: 0;
+  /* padding-top 把书名区推到页面上部约 1/3；越大越靠下（200px 档） */
+  padding: 200px 20px 28px 20px;
+}
+.cover-top {
+  text-align: center;
+}
+.cover-rule {
+  text-align: center;
+  color: #9a9a9a;
+  font-size: 15px;
+  letter-spacing: 8px;
+  text-indent: 0;
+  margin: 0 0 14px 0;
+}
+.cover-rule-thin {
+  color: #b4b4b4;
+  font-size: 12px;
+  letter-spacing: 5px;
+  margin: 14px 0 0 0;
+}
 .book-title {
 ]] .. title_font .. [[
   text-align: center;
   font-weight: bold;
-  font-size: 1.8em;
+  font-size: ]] .. title_size .. [[px;
+  line-height: 1.25;
   text-indent: 0;
-  margin: 3em 0;
-  page-break-after: always;
+  margin: 10px 0;
+  word-break: break-word;
+}
+.cover-bottom {
+  /* 固定 margin 把署名推到页面下部约 1/4：书名在上、署名在下，中间留白即封面感。
+     想让署名再高/再低，只改这个 px 值（越大越靠下）；别改用 em，会随字号缩放分页。
+     550px 档位：署名靠近下部 1/4。 */
+  margin-top: 550px;
+  text-align: center;
+}
+.cover-author {
+  text-align: center;
+  color: #333;
+  font-size: 46px;
+  font-weight: bold;
+  line-height: 1.3;
+  letter-spacing: 2px;
+  text-indent: 0;
+  margin: 0 0 12px 0;
+}
+.cover-subtitle {
+  text-align: center;
+  color: #888;
+  font-size: 46px;
+  line-height: 1.3;
+  letter-spacing: 2px;
+  text-indent: 0;
+  margin: 0;
 }
 ]]
 end
@@ -1518,18 +1780,44 @@ end
 function Converter.write_epub_tail(zip, opts, book_title, nested, opf_list, uid, modified)
     local indent = opts.indent or "2em"
     local tp = opts.title_page == true
+    local front = opts.front_matter
+    local author = front and front.author or nil
+    local intro_paras = front and front.intro_paras or nil
+    local has_intro = intro_paras and #intro_paras > 0
+
+    -- 开启封面页且有渲染钩子时尝试 PNG 封面；全程 pcall，失败不影响转换。
+    local png_data = nil
+    if tp and type(Converter.render_cover_png) == "function" then
+        local ok, res = pcall(Converter.render_cover_png, book_title, author, opts.style)
+        if ok and type(res) == "string" and #res > 8 then png_data = res end
+    end
+    local use_image = png_data ~= nil
+
     local css = Converter.build_style_css({ indent = indent, style = opts.style })
-    if tp then css = css .. Converter.build_title_page_css(opts.style) end
+    if tp then css = css .. Converter.build_title_page_css(opts.style, use_image, book_title) end
     zip:add("OEBPS/style.css", css)
     local nav_nodes, opf_toc = nested, opf_list
+    local cover_file = nil
     if tp then
         nav_nodes = Converter.prepend_title_page(nested, book_title)
         opf_toc = Converter.prepend_title_page(opf_list, book_title)
-        zip:add(Converter.TITLE_PAGE_FILE, Converter.build_title_page(book_title, opts.style))
+        cover_file = Converter.TITLE_PAGE_FILE
+        if use_image then
+            zip:add(Converter.COVER_IMAGE_FILE, png_data)
+        end
+        zip:add(cover_file, Converter.build_title_page(book_title, opts.style, author, use_image))
+    end
+    -- 简介独立成页，紧跟封面之后、正文之前。
+    if has_intro then
+        zip:add(Converter.INTRO_PAGE_FILE, Converter.build_intro_page(intro_paras, book_title, opts.style))
+        -- 目录里插一条「内容简介」，位于封面之后、第一章之前
+        local intro_node = { file = Converter.INTRO_PAGE_FILE, title = "内容简介", level = -1, toc = true, children = {} }
+        table.insert(nav_nodes, tp and 2 or 1, intro_node)
+        table.insert(opf_toc, tp and 2 or 1, intro_node)
     end
     zip:add("OEBPS/nav.xhtml", Converter.build_nav(nav_nodes, book_title, opts.style))
     zip:add("OEBPS/toc.ncx", Converter.build_ncx(nav_nodes, book_title, uid))
-    zip:add("OEBPS/content.opf", Converter.build_opf(opf_toc, book_title, uid, modified))
+    zip:add("OEBPS/content.opf", Converter.build_opf(opf_toc, book_title, uid, modified, cover_file, author, intro_paras, use_image))
 end
 
 -- 样式表（排版优化：借鉴 txtstyle.koplugin 的参数模型，在【转换时】一次性烘焙进
@@ -1542,8 +1830,7 @@ function Converter.build_style_css(opts)
     local indent = opts.indent or "2em"
     local s = Converter.resolve_style(opts.style)
 
-    -- v2.3.0：三类字体分别生成 CSS 声明。font-body 用于正文，font-title 用于章节标题
-    -- 与书名页，font-toc 用于目录（目录字体注入在 build_nav 的内联样式）。
+    -- 三类字体 CSS 声明：font-body 正文、font-title 标题/书名页、font-toc 目录。
     local function family_decl(fam)
         if fam and fam ~= "" then
             return string.format('  font-family: "%s", serif;\n', fam:gsub('["\\]', ""))
@@ -1561,9 +1848,7 @@ function Converter.build_style_css(opts)
     local p_indent = string.format("%.2fem", s.text_indent / 100)
     local p_margin = string.format("%.2fem", s.para_spacing / 100)
 
-    -- v2.6.0：个性字体（英文/数字）规则。仅当对应字体被设置时输出，避免空规则。
-    -- 使用 class 选择器（crengine 可靠支持），配合 markup_script_html 生成的 <span>。
-    -- 中文不单列规则——跟随所在角色字体（标题用标题字体、正文用正文字体）。
+    -- 个性字体（英文/数字）规则：设置时才输出；中文跟随角色字体。
     local script_css = ""
     if s.font_latin ~= "" then
         script_css = script_css .. string.format('.t2e-latin { font-family: "%s", serif; }\n',
@@ -1684,34 +1969,57 @@ function Converter.build_ncx(nodes, book_title, uid)
 end
 
 -- content.opf：元数据 / manifest / spine
-function Converter.build_opf(toc, book_title, uid, modified)
+-- cover_file：可选封面 XHTML 路径。有封面时用 <guide> 的 cover reference 让阅读器识别封面页，封面 item 标 id="cover"。
+function Converter.build_opf(toc, book_title, uid, modified, cover_file, author, intro_paras, use_image)
     uid = uid or Converter.gen_uid()
     modified = modified or os.date("!%Y-%m-%dT%H:%M:%SZ")
     local manifest = {}
     manifest[#manifest + 1] = '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
     manifest[#manifest + 1] = '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
     manifest[#manifest + 1] = '<item id="css" href="style.css" media-type="text/css"/>'
+    -- 图片封面写入 manifest 并加 cover-image 语义，供阅读器识别缩略图。
+    if use_image then
+        manifest[#manifest + 1] = '<item id="cover-image" href="cover.png" media-type="image/png" properties="cover-image"/>'
+    end
     local spine = {}
+    local cover_href = cover_file and string.gsub(cover_file, "^OEBPS/", "") or nil
     for i, ch in ipairs(toc) do
         local href = string.gsub(ch.file, "^OEBPS/", "")
-        manifest[#manifest + 1] = '<item id="chap' .. i .. '" href="' .. escape_attr(href) .. '" media-type="application/xhtml+xml"/>'
-        spine[#spine + 1] = '<itemref idref="chap' .. i .. '"/>'
+        local is_cover = cover_href and href == cover_href
+        local item_id = is_cover and "cover" or ("chap" .. i)
+        manifest[#manifest + 1] = '<item id="' .. item_id .. '" href="' .. escape_attr(href) .. '" media-type="application/xhtml+xml"/>'
+        spine[#spine + 1] = '<itemref idref="' .. item_id .. '"/>'
     end
+    local guide = ""
+    if cover_href then
+        guide = [[
+<guide>
+<reference type="cover" title="Cover" href="]] .. escape_attr(cover_href) .. [["/>
+</guide>]]
+    end
+    -- 真实作者写入 dc:creator；简介首段写入 dc:description。
+    local creator = (author and author ~= "") and escape_xml(author) or "txt2epub"
+    local description = ""
+    if intro_paras and #intro_paras > 0 then
+        local desc = table.concat(intro_paras, " ")
+        description = "<dc:description>" .. escape_xml(desc) .. "</dc:description>\n"
+    end
+    local cover_meta = use_image and '<meta name="cover" content="cover-image"/>\n' or ""
     return [[<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" xml:lang="zh">
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
 <dc:identifier id="bookid">]] .. escape_xml(uid) .. [[</dc:identifier>
 <dc:title>]] .. escape_xml(book_title) .. [[</dc:title>
 <dc:language>zh</dc:language>
-<dc:creator>txt2epub</dc:creator>
-<meta property="dcterms:modified">]] .. escape_xml(modified) .. [[</meta>
+<dc:creator>]] .. creator .. [[</dc:creator>
+]] .. description .. cover_meta .. [[<meta property="dcterms:modified">]] .. escape_xml(modified) .. [[</meta>
 </metadata>
 <manifest>
 ]] .. table.concat(manifest, "\n") .. [[
 </manifest>
 <spine toc="ncx">
 ]] .. table.concat(spine, "\n") .. [[
-</spine>
+</spine>]] .. guide .. [[
 </package>]]
 end
 
@@ -1939,9 +2247,7 @@ function Converter.build_epub_streaming(line_iter, kind, arg, book_title, out_pa
         -- XHTML（Kindle indexer / 渲染卡顿、甚至重启的已知诱因）。
         paras = expand_long_paras(paras, MAX_CHAPTER_BYTES, 64 * 1024)
         i = i + 1
-        -- v2.1.7：先按「每段字节 + 包装开销」估算整章体积，超限直接走分片，
-        -- 不再先用 build_chapter_xhtml 拼出整章大串（那会造成与 docx 旧路径
-        -- 同类的瞬时内存尖峰，叠加高基线堆可触发 OOM）。与 paragraphs 路径一致。
+        -- 先估算整章体积，超限直接分片，避免拼出整章大串造成内存尖峰。
         local approx = 0
         for k = 1, #paras do approx = approx + #paras[k] + XHTML_PARA_OVERHEAD end
         if approx > MAX_CHAPTER_BYTES and #paras > 1 then
@@ -2060,6 +2366,15 @@ function Converter.build_epub_streaming(line_iter, kind, arg, book_title, out_pa
             patterns = { arg }
         else
             patterns = nil
+        end
+
+        -- 先抽走文件开头的前置信息块，元数据经 opts.front_matter 传给 OPF/封面/简介页。
+        local front
+        front, line_iter = Converter.extract_front_matter(line_iter)
+        if front.found then
+            opts.front_matter = front
+            -- 前置信息块的书名优先作为 EPUB 内部书名/封面（比带 _txt 后缀的文件名更干净）
+            if front.title and front.title ~= "" then book_title = front.title end
         end
 
         local current = nil
@@ -2220,19 +2535,8 @@ function Converter.recover_docx_headings(paragraphs, opts)
 end
 
 ------------------------------------------------------------------------
--- v2.1.8 层级精修：修复「卷/章同为 Heading1」导致目录不折叠
---   真机 big_novel.docx 的 3 个「第X卷」与 301 个「第X章」全标 Heading1、
---   60 个「第X节」标 Heading2 —— 卷章同级，nest_toc 把 300+ 条平铺，
---   卷节点无法折叠。long_chapter.docx 则是卷 H1/章 H2/节 H3，天然三级。
---   本函数只在「文本语义层级比原始样式层级更丰富」时才用
---   「卷/部/册/篇=0、章/回=1、节/集/幕=2」替换，保守触发，避免破坏：
---     * long_chapter（样式3级 == 文本3级，不动）
---     * markup <hN> 正确分级的文档（样式3级 == 文本3级，不动）
---     * 标题无「第X章」字样、title_level 只能给默认值的文档（无明确文本层级，不动）
---   同时放在公共入口，一并修复 markup 出现「卷章同为 <h1>」的同类平铺。
-------------------------------------------------------------------------
--- 仅当标题文本「明确命中」卷/章/节标记时返回语义层级(0/1/2)，否则 nil。
--- 与 title_level 的区别：后者对无标记文本默认返回 1，不能用于判断层级是否更丰富。
+-- 层级精修：当文本语义层级比原始样式层级更丰富时，按「卷/部/册/篇=0、章/回=1、节/集/幕=2」替换。
+-- 仅当标题明确命中卷/章/节标记时返回语义层级(0/1/2)，否则 nil。
 local function explicit_title_level(line)
     line = trim(line or "")
     if line == "" then return nil end
@@ -2302,8 +2606,7 @@ function Converter.build_epub_from_paragraphs(paragraphs, book_title, out_path, 
     paragraphs = paragraphs or {}
     book_title = book_title or opts.book_title or "未命名"
 
-    -- v2.1.8：精修被样式压平的层级（卷/章同为 Heading1 → 卷不折叠）。
-    -- 在消费段落前一次性完成，仅改 heading 的 level 字段，不增删段落、不损失内容。
+    -- 精修被样式压平的层级（卷/章同为 Heading1），仅改 heading 的 level 字段。
     local lvl_applied, lvl_changed, lvl_orig_kinds, lvl_text_kinds = refine_heading_levels(paragraphs)
     if lvl_applied and type(hooks.on_diag) == "function" then
         pcall(hooks.on_diag, { level_refined = true, level_changed = lvl_changed,
@@ -2481,10 +2784,8 @@ function Converter.build_epub_from_docx(path, out_path, opts, hooks)
 end
 
 ------------------------------------------------------------------------
--- 9d-1a-2. RTF 入口（v2.1.6）：插件直接解析源文件，不依赖 KOReader DOM。
---   KOReader 对负数 \u 转义的 RTF 会在该处乱码/截断，导致目录与正文缺失；
---   rtf.lua 自行解码 \u（含负数）、\par、\b，拿到完整标题与正文。
---   返回第三个值 stats（含 garbled/headings/body_paras）供日志与提示。
+-- RTF 入口：插件直接解析源文件（rtf.lua 解码 \u/\par/\b），不依赖 KOReader DOM。
+-- 返回第三个值 stats（garbled/headings/body_paras）供日志与提示。
 ------------------------------------------------------------------------
 function Converter.build_epub_from_rtf(path, out_path, opts, hooks)
     opts = opts or {}
@@ -2601,10 +2902,8 @@ function Converter.is_empty_document_result(stats, threshold)
     return v < (threshold or 20)
 end
 
--- v2.2.1：目录诊断文案（纯函数，便于 main 与测试共用）。
--- 有完整 TOC 时走惰性流式、detected_titles 恒为 0（不再重切正文标题以省内存），
--- 目录来自阅读器权威 TOC、本身带语义层级，绝不能误报「未识别标题/按分片生成」。
--- 返回：诊断字符串（需要写入日志时），或 nil（无需提示）。
+-- 目录诊断文案（纯函数，main 与测试共用）：有完整 TOC 时不误报「未识别标题」。
+-- 返回诊断字符串，或 nil（无需提示）。
 function Converter.toc_diagnostic(stats)
     if type(stats) ~= "table" then return nil end
     local detected = stats.detected_titles or 0
@@ -2999,14 +3298,9 @@ function Converter.build_epub_from_document(doc_api, out_path, opts, hooks)
     local get_html = (type(doc_api.get_html) == "function") and doc_api.get_html or nil
 
     --------------------------------------------------------------------
-    -- 1) 由 TOC / 渲染 HTML 构造章节（title / level / raw_html）
-    --    v2.2.0 内存修复：有完整 TOC 的文档（典型：超长 EPUB 重复转换，数百~上千章）
-    --    改为「惰性取正文」——此处只记录每章的 xpointer 区间，正文 HTML 推迟到写盘
-    --    阶段逐章 get_html → 写出 → 立即释放。旧实现在阶段 1 就把全书每章 HTML
-    --    一次性驻留，再无条件跑重量级 resplit（html_to_blocks 生成全书 blocks 副本），
-    --    内存峰值 = 全书正文 × 数倍，Kindle 上直接 OOM 被 Killed（2026-12-07 03:09
-    --    真机 crash.log 末尾 Killed、txt2epub.log 停在「开始生成 EPUB」）。
-    --    无 TOC 的 DOM 兜底格式（.doc/.rtf/.fb2）仍需全量正文做标题重切，保持原样。
+    -- 1) 由 TOC / 渲染 HTML 构造章节：只记录 xpointer 区间，正文 HTML 推迟到写盘阶段
+    --    逐章 get_html → 写出 → 立即释放（内存峰值 = 单章）。
+    --    无 TOC 的 DOM 兜底格式（.doc/.rtf/.fb2）仍需全量正文做标题重切。
     --------------------------------------------------------------------
     local chapters = {}
     local toc = doc_api.toc or {}
@@ -3095,10 +3389,10 @@ function Converter.build_epub_from_document(doc_api, out_path, opts, hooks)
         chapters[#chapters + 1] = { title = book_title, level = 0, raw_html = "" }
     end
 
-    -- v2.1.9：源为 .epub 时剔除旧书名页章节，避免与新生成书名页重复（目录出现两个「书名」）。
+    -- 源为 .epub 时剔除旧书名页章节，避免与新封面重复。
     -- write_epub_tail 在 opts.title_page 为真时总会新加一张书名页，故这里必须去重。
     -- 只在剔除后仍有章节时才生效，避免把书删空；统计写入 stats 供日志核查。
-    -- v2.2.0：书名页只可能出现在书首，惰性取前几章判定即可，绝不触发全书 HTML 下载。
+    -- 书名页只在书首，惰性取前几章判定即可。
     local dedup_title_pages = 0
     if opts.from_epub and #chapters > 1 then
         local kept = {}
@@ -3125,7 +3419,7 @@ function Converter.build_epub_from_document(doc_api, out_path, opts, hooks)
     --     只有「重切后章节数明显更多」才替换，避免破坏已有的完整 TOC。
     --------------------------------------------------------------------
     -- 记录原始 DOM HTML 片段样本，供 .txt2epub.log 诊断真机渲染结构。
-    -- v2.2.0：惰性取首章样本即释放，不驻留全书正文。
+    -- 惰性取首章样本即释放。
     local dom_html_sample = ""
     for _, ch in ipairs(chapters) do
         local h = chapter_html(ch)
@@ -3137,11 +3431,7 @@ function Converter.build_epub_from_document(doc_api, out_path, opts, hooks)
         probe_release(ch)
     end
 
-    -- v2.2.0 核心：重量级 resplit 只在「无 TOC」的 DOM 兜底场景运行。
-    -- 该场景（.doc/.rtf/.fb2 的 getToc() 返回 0）必须把全书正文展开成 blocks
-    -- 才能识别卷/章/节标题，属于必要开销且实测（big_novel 2.2MB）可控。
-    -- 有完整 TOC 时（超长 EPUB 重复转换）TOC 本身已是权威目录，重切既无收益
-    -- 又会把全书正文展开成 blocks 副本 → 内存翻数倍导致 OOM，故整体跳过。
+    -- 重量级 resplit 只在「无 TOC」的 DOM 兜底场景（getToc() 返回 0）运行；有完整 TOC 时跳过。
     local detected_titles, resplit, resplit_mode = 0, false, "否"
     if toc_n0 == 0 then
         local rebuilt, hits = resplit_chapters_by_heading(chapters, book_title)
@@ -3160,9 +3450,7 @@ function Converter.build_epub_from_document(doc_api, out_path, opts, hooks)
     end
 
     -- 空结果体检：逐章累加「正文」去标签/实体后的可见字符数。
-    -- v2.2.0：不再在写盘前遍历全书（那会把惰性章节全取回内存），改为 emit 时
-    -- 逐章统计，峰值始终只有单章正文。CreDocument 对 Word 常只返回单节点，
-    -- 这里把"疑似空书"量化，交给上层提示用户。
+    -- emit 时逐章统计可见字符数（不遍历全书），量化"疑似空书"交给上层提示。
     local visible_chars = 0
     local function count_visible(h)
         if not h or h == "" then return 0 end
@@ -3182,9 +3470,7 @@ function Converter.build_epub_from_document(doc_api, out_path, opts, hooks)
     }
 
     --------------------------------------------------------------------
-    -- 2) 逐章写出（复用同一套 EPUB 构件与轻量 toc 元数据）
-    --    v2.2.0：惰性取正文 → 写盘 → 立即释放，内存峰值 = 单章正文。
-    --    每章（含每个分片）都 on_yield，杜绝超长书转换时 UI 长时间冻结。
+    -- 2) 逐章写出：惰性取正文 → 写盘 → 立即释放（峰值 = 单章），每章 on_yield 避免 UI 冻结。
     --------------------------------------------------------------------
     local zip = ZipWriter:new(out_path)
     zip:add("mimetype", "application/epub+zip")
@@ -3250,14 +3536,9 @@ function Converter.build_epub_from_document(doc_api, out_path, opts, hooks)
 end
 
 ------------------------------------------------------------------------
--- 10. 排版预览（v2.8.0）
---   用【当前转换设置】（预设 + 三类角色字体 + 个性字体 + 缩进）生成一份迷你 EPUB，
---   内容是专门设计的示例文本：多级标题（卷/章/节）+ 中文/英文/数字混排段落，
---   便于在真机上直观确认字体、行距、段距、首行缩进、字距、对齐、个性字体等效果。
---   纯函数式构建：复用与正式转换完全相同的 build_chapter_xhtml / build_style_css /
---   write_epub_tail，保证"所见即所得"= 实际转换结果。体积极小（几 KB），不占内存。
---   style 参数：已 resolve 的样式表（由 main 的 get_style() 提供）。
---   返回：true, out_path；失败抛错由调用方 pcall 捕获。
+-- 排版预览：用当前转换设置生成迷你 EPUB（示例文本含多级标题 + 中/英/数字混排），
+-- 复用正式转换的构建块，所见即所得；体积极小。style 为已 resolve 的样式表。
+-- 返回：true, out_path；失败抛错由调用方 pcall 捕获。
 ------------------------------------------------------------------------
 function Converter.build_preview_epub(style, out_path, book_title)
     local s = Converter.resolve_style(style)
