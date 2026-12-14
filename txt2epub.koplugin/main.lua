@@ -17,6 +17,77 @@ local _ = require("gettext")
 -- 核心转换模块（纯 Lua，无 KOReader 依赖）
 local Converter = require("converter")
 
+-- 封面方案：回到 v2.0 已验证的纯 CSS 固定 px 封面（整页、不缩放、不分页）。
+-- v3.6/v3.7 曾注入 PNG 图片封面钩子（cover_render），但图片用 width:100% 在 KOReader
+-- crengine / Kindle 原生下同样随视口缩放，且真机 PNG 写出因 blitbuffer 颜色 API 差异失败降级。
+-- 因此不再注入钩子，Converter.render_cover_png 保持 nil，write_epub_tail 稳定走 CSS 封面。
+
+-- AZW3 子功能：EPUB → Kindle AZW3(KF8)。
+-- v3.4：唯一路径是内置 ARM 静态二进制 boko（完整转换，支持长文本/多章节/中文/元数据）。
+--   golden 骨架方案已移除；样式一律沿用源 EPUB 自带，不提供字体覆盖选项。
+--   仅支持 .epub 输入。
+local EPUBReskin = require("epub_reskin")
+
+-- EPUB 直接解析器：.epub 源重排版时绕开 KOReader DOM 提取，避免末章截断/封面缩放。
+local EPUB = require("epub")
+
+-- 插件目录（boko 二进制与模块同目录树的 bin/ 下）
+local PLUGIN_DIR = (function()
+    local src = debug and debug.getinfo and debug.getinfo(1, "S")
+    if src and src.source and src.source:sub(1, 1) == "@" then
+        return src.source:sub(2):match("^(.*)/[^/]+$")
+    end
+    return nil
+end)()
+local BOKO_BIN = PLUGIN_DIR and (PLUGIN_DIR .. "/bin/boko") or nil
+
+-- 临时目录
+local function azw3_tmpdir()
+    local dir = os.getenv("TMPDIR")
+    if type(dir) ~= "string" or dir == "" then dir = os.getenv("TEMP") end
+    if type(dir) ~= "string" or dir == "" then dir = "/tmp" end
+    return dir
+end
+
+-- 确保二进制有可执行权限（zip 打包会丢失 exec 位）；返回是否可用
+local function boko_ready(log)
+    if not BOKO_BIN then
+        if log then log("boko 路径未知（无法定位插件目录）") end
+        return false
+    end
+    local f = io.open(BOKO_BIN, "rb")
+    if not f then
+        if log then log("boko 二进制不存在：" .. BOKO_BIN) end
+        return false
+    end
+    f:close()
+    -- 无条件 chmod +x，规避 zip 丢失执行位
+    os.execute(string.format('chmod +x "%s" 2>/dev/null', BOKO_BIN))
+    return true
+end
+
+-- 调用 boko 转换；返回 true/false, err
+local function boko_convert(in_epub, out_azw3, log)
+    if not boko_ready(log) then return false, "boko 不可用" end
+    local cmd = string.format('"%s" convert "%s" "%s" -q 2>&1', BOKO_BIN, in_epub, out_azw3)
+    if log then log("调用 boko：" .. cmd) end
+    local ret = os.execute(cmd)
+    if log then log("boko 返回码：" .. tostring(ret)) end
+    local f = io.open(out_azw3, "rb")
+    if not f then return false, "boko 未生成输出文件" end
+    local sz = f:seek("end")
+    f:close()
+    if not sz or sz < 1024 then return false, "boko 输出文件过小：" .. tostring(sz) end
+    -- 校验 BOOKMOBI 头（PalmDB 类型字段在 offset 60..63）
+    local g = io.open(out_azw3, "rb")
+    local head = g:read(68)
+    g:close()
+    if not head or head:sub(61, 68) ~= "BOOKMOBI" then
+        return false, "boko 输出不是合法 AZW3（无 BOOKMOBI 头）"
+    end
+    return true, nil
+end
+
 -- 文件是否存在：用 Lua 标准库 io.open 判断（所有 KOReader 版本均可用）。
 -- 注意：不依赖 util.fileExists —— 部分 KOReader 版本该函数不存在，
 -- 一旦调用即触发 "attempt to call field 'fileExists' (a nil value)" 并 panic 崩溃进程。
@@ -69,7 +140,7 @@ function TXT2EPUB:init()
 end
 
 -- KOReader 构建菜单时调用本函数并传入 menu_items 表。
--- 一级菜单两项：开始转换 / 排版设置（样式设置 + 字体设置）。
+-- 一级菜单三项：转换EPUB / 排版设置（样式设置 + 字体设置）/ 转换AZW3（开始转换 + 样式来源）。
 -- 必须用 sorting_hint 归入 "tools" 菜单；切勿手动改写 menu_items.tools.sub_item_table。
 function TXT2EPUB:addToMainMenu(menu_items)
     menu_items.txt2epub = {
@@ -77,11 +148,11 @@ function TXT2EPUB:addToMainMenu(menu_items)
         sorting_hint = "tools",
         sub_item_table = {
             {
-                text = _("开始转换"),
+                text = _("转换EPUB"),
                 callback = function()
                     self:convert()
                 end,
-                -- 注意：旧实现用 enabled_func 判断“当前文档是否为 .txt/.docx”，
+                -- 注意：旧实现用 enabled_func 判断"当前文档是否为 .txt/.docx"，
                 -- 一旦判断为否，TouchMenu 会把本项置灰且不可点击，且【没有任何提示】，
                 -- 用户完全不知道为什么点不了、也不知道当前文件被识别成了什么 —— 即本次“按钮变灰”的根因。
                 -- 改为：按钮始终可点，真正的类型校验放到 convert() 内，并在不支持时给出明确提示
@@ -91,6 +162,14 @@ function TXT2EPUB:addToMainMenu(menu_items)
                 text = _("排版设置…"),
                 sub_item_table_func = function()
                     return self:gen_typeset_menu()
+                end,
+            },
+            {
+                -- AZW3 子功能：EPUB → Kindle AZW3。v3.4 起一律沿用源 EPUB 自带样式，
+                -- 不再提供"样式来源/字体覆盖"选项——要换样式请先改 EPUB 本身的样式与字体。
+                text = _("转换AZW3"),
+                callback = function()
+                    self:convert_azw3()
                 end,
             },
             -- 章节标题识别用内置规则；edit_pattern/gen_regex_menu 保留供旧调用方兼容。
@@ -409,6 +488,97 @@ function TXT2EPUB:get_fonts()
     }
 end
 
+-- 把某一类选中字体名展开成 CSS font-family 候选串。
+-- 背景：用户在样式设置里「选择」字体后，保存的是 KOReader 字体列表里的 face.name
+--   （常见为 PostScript 名，如 FZLiBian-S02）。而 Kindle 原生 fonts/ 目录按字体的
+--   「内部真实名」匹配（族名/全名/PostScript 名），两者往往不一致，只写选中名会匹配不到
+--   而回退默认字体。这里把该字体所有能拿到的名字都写进候选，让 Kindle 逐个匹配：
+--     1) 选中名本身（KOReader 可识别，放首位）
+--     2) name table 的族名(1)/全名(4)/PostScript(6)——aliases
+--     3) 字体文件名（去扩展名，如 FZlibian_GBK）及其去版本/编码后缀的基名
+--     4) 从选中名派生的基名（FZLiBian-S02 → FZLiBian）
+-- 全程只写 CSS font-family，不内嵌字体文件；任一步失败都能安全降级。
+function TXT2EPUB:_font_css_names(kind)
+    local name = self:get_font(kind)
+    if name == "" then return "" end
+    local list = self:get_font_list()
+
+    local seen, parts = {}, {}
+    local function add(v)
+        if type(v) ~= "string" then return end
+        v = v:gsub('["\\,;]', ""):gsub("%s+", " ")
+        v = v:match("^%s*(.-)%s*$") or ""
+        -- 日志实证（txt2epub.log）：部分字体的 name table 被字体厂商塞了广告后缀，
+        --   甚至读到乱码，如 "??????????ID?wanshuma?"、
+        --   "汉仪南宫体 微信公众号：数码迷（ID：wanshuma）"。这类名字 Kindle 永远
+        --   匹配不到，还会挤占首选候选位。统一清洗：先砍广告尾巴，再跳过多问号乱码名。
+        v = v:gsub("%s*微信公众号.*$", "")
+        v = v:gsub("%s*[（(]%s*[Ii][Dd]%s*[：:].*$", "")
+        v = v:match("^%s*(.-)%s*$") or ""
+        if v == "" then return end
+        local qcount = select(2, v:gsub("%?", ""))
+        if qcount >= 2 then return end  -- 正常字体名不含问号；>=2 视为乱码
+        if not seen[v] then seen[v] = true; parts[#parts + 1] = v end
+    end
+
+    -- 1) 选中名放首位（KOReader 自身可识别）。
+    add(name)
+
+    -- 2) 定位字体项：先精确匹配，再大小写/分隔符无关的模糊匹配
+    --    （如选中 FZLiBian-S02、列表名为 FZlibian_GBK 时仍可关联）。
+    local found
+    for _, f in ipairs(list) do
+        if f.name == name then found = f; break end
+    end
+    if not found then
+        -- 归一化：小写、去分隔符，并剥离版本/编码后缀（S02 / GBK / Regular 等），
+        -- 使 FZLiBian-S02 与 FZlibian_GBK 能关联为同一字体。
+        local function norm(s)
+            local v = tostring(s or ""):lower():gsub("[-_%s]", "")
+            v = v:gsub("s%d+", ""):gsub("gbk", ""):gsub("regular", "")
+            return v
+        end
+        local nn = norm(name)
+        for _, f in ipairs(list) do
+            if norm(f.name) == nn
+                or (f.path and norm(f.path:match("([^/\\]+)%.[^.]+$") or "") == nn) then
+                found = f; break
+            end
+        end
+    end
+
+    if found then
+        -- 3) name table 里的所有真实名。
+        for _, a in ipairs(found.aliases or {}) do add(a) end
+        -- 4) 字体文件名（Kindle fonts/ 目录按文件名也能命中部分固件）。
+        if type(found.path) == "string" and found.path ~= "" then
+            local base = found.path:match("([^/\\]+)%.[^.]+$")
+            if base then
+                add(base)
+                add(base:gsub("%-S%d+$", ""):gsub("_?[Gg][Bb][Kk]$", ""))
+            end
+        end
+    end
+
+    -- 5) 从选中名本身派生基名（FZLiBian-S02 → FZLiBian）作为兜底。
+    local stem = name:gsub("%-S%d+$", ""):gsub("_?[Gg][Bb][Kk]$", "")
+    add(stem)
+
+    self:_log(string.format("[字体] %s: 选中=%s 命中字体=%s 候选=%s", kind, name,
+        tostring(found and found.name or "无"), table.concat(parts, " | ")))
+    return table.concat(parts, ",")
+end
+
+-- 生成 EPUB/AZW3 用的样式：在普通 get_style() 基础上，把三类正文字体名展开为多候选名。
+-- 仅在真正导出时调用（get_font_list 会扫描字体目录，避免菜单展示路径卡顿）。
+function TXT2EPUB:_style_for_export()
+    local s = self:get_style()
+    s.font_title = self:_font_css_names("title")
+    s.font_body  = self:_font_css_names("body")
+    s.font_toc   = self:_font_css_names("toc")
+    return s
+end
+
 -- 解析为完整的排版参数表（基准预设 + 微调覆盖 + 全局三类字体）。
 -- 说明：「预设」选中的基准与微调覆盖都会被持久化保存，因此每次转换默认沿用当前设置，
 -- 直到用户再次更改。没改过微调时，结果就等于纯基准预设。
@@ -512,7 +682,31 @@ function TXT2EPUB:get_font_list()
                         seen[fam] = true
                         -- name：英文族名，作为存储值与 CSS font-family（系统可识别）
                         -- display：本地化显示名（中文界面→中文名 + 样式），仅用于菜单展示
-                        out[#out + 1] = { name = fam, display = self:_font_display(fam, face, lang), path = p }
+                        -- aliases：同一字体在 name table 里的族名/全名/PostScript 名，
+                        --   写进 CSS font-family 候选列表，供 Kindle 原生 fonts/ 目录按真实名匹配。
+                        local aliases = {}
+                        local function add_alias(v)
+                            if type(v) == "string" and v ~= "" and v ~= fam then
+                                local clean = v:gsub('["\\,;]', ""):gsub("%s+", " ")
+                                clean = clean:match("^%s*(.-)%s*$") or clean
+                                if clean ~= "" and clean ~= fam then
+                                    local dup = false
+                                    for _, a in ipairs(aliases) do if a == clean then dup = true break end end
+                                    if not dup then aliases[#aliases + 1] = clean end
+                                end
+                            end
+                        end
+                        if type(face.names) == "table" then
+                            for _, nameentry in pairs(face.names) do
+                                if type(nameentry) == "table" then
+                                    add_alias(nameentry[1])   -- 1 = Family
+                                    add_alias(nameentry[4])   -- 4 = Full name
+                                    add_alias(nameentry[6])   -- 6 = PostScript name
+                                end
+                            end
+                        end
+                        out[#out + 1] = { name = fam, display = self:_font_display(fam, face, lang),
+                                          path = p, aliases = aliases }
                     end
                 end
             end
@@ -578,7 +772,8 @@ function TXT2EPUB:gen_style_menu()
 end
 
 -- 字体设置子菜单：角色三类（标题/目录/正文）+「个性设置…」（英文/数字）。
--- 字体列表用 font_func 以自身字体渲染，所见即所得；首选「默认」= 跟随角色字体。
+-- v3.3 起字体列表统一用界面字体显示（不再逐项加载字体 face，避免卡顿）；
+-- 首选「默认」= 跟随角色字体。
 -- 个性设置作用于自解析路径正文；DOM 兜底路径保留原 HTML 不拆字。
 function TXT2EPUB:gen_font_settings_menu()
     return {
@@ -725,14 +920,46 @@ function TXT2EPUB:_save_custom_field(field, value)
 end
 
 -- 某一类字体的选择子菜单（kind = title / body / toc）。
--- 关键：每个字体项带 font_func，KOReader TouchMenu 会用该函数返回的 face 渲染字体名，
--- 实现「列表即用该字体显示名字、所见即所得」（与 KOReader 官方字体选择器同款机制，
--- 见 touchmenu.lua：face = self.item.font_func(self.face.orig_size)）。
+-- v3.4：恢复"字体名用该字体本身渲染"的所见即所得预览，但改用 KOReader 官方 readerfont.lua
+-- 的安全做法，避免 v3.2 自造 font_func 造成的卡顿：
+--   * 用 cre.getFontFaceFilenameAndFaceIndex 取 (文件名, faceindex)，交给有全局 face 缓存的
+--     Font:getFace(filename, size, faceindex)；同一字体重复渲染命中缓存，不重复解析字形文件。
+--     v3.2 传的是字体绝对路径 + 无 faceindex，绕开缓存、每个字体文件都被重新解析，才卡。
+--   * 受 KOReader 官方开关 font_menu_use_font_face 控制（默认开）；用户若觉得卡，可在
+--     KOReader「字体与排版 › 用字体本身显示字体名」关闭，列表即退回统一界面字体——
+--     与本插件无关、是阅读器自带机制，无需重装插件。
+--   * 全程 pcall；cre 不可用或解析失败时降级为统一界面字体，绝不崩溃。
 -- 「默认（衬线体）」始终可选，不依赖字体扫描结果。
 local FONT_KIND_LABEL = {
     title = _("标题字体"), body = _("正文字体"), toc = _("目录字体"),
     latin = _("英文字体"), digit = _("数字字体"),
 }
+
+-- 官方同款 font_func：返回用该字体渲染的 face，受 font_menu_use_font_face 开关控制。
+local function build_font_func(font)
+    return function(size)
+        if not (G_reader_settings and G_reader_settings:nilOrTrue("font_menu_use_font_face")) then
+            return nil
+        end
+        local ok, face = pcall(function()
+            local okf, Font = pcall(require, "ui/font")
+            if not okf or not Font then return nil end
+            local okc, cre = pcall(require, "ffi/credocument")
+            if okc and cre and type(cre.getFontFaceFilenameAndFaceIndex) == "function" then
+                local filename, faceindex = cre.getFontFaceFilenameAndFaceIndex(font.name)
+                if filename then
+                    return Font:getFace(filename, size, faceindex)
+                end
+            end
+            -- 降级：用字体文件路径（可能不在缓存，但仅此字体一次，且受开关保护）
+            if font.path and font.path ~= "" then
+                return Font:getFace(font.path, size)
+            end
+            return nil
+        end)
+        return ok and face or nil
+    end
+end
 
 function TXT2EPUB:gen_font_picker(kind)
     local key = FONT_KEYS[kind]
@@ -747,9 +974,6 @@ function TXT2EPUB:gen_font_picker(kind)
             if G_reader_settings then G_reader_settings:saveSetting(key, nil) end
         end,
     }
-    -- 预生成每个字体的 font_func：用该字体文件渲染它的名字。
-    -- Font:getFace 走 pcall，任一字体加载失败时返回 nil，TouchMenu 会回退默认 face。
-    local ok_font, Font = pcall(require, "ui/font")
     for _i, f in ipairs(fonts) do
         local font = f  -- 拷贝循环变量，避免闭包共享导致“选哪个字体都存成最后一个”
         local item = {
@@ -759,21 +983,12 @@ function TXT2EPUB:gen_font_picker(kind)
                 if G_reader_settings then G_reader_settings:saveSetting(key, font.name) end
             end,
         }
-        if ok_font and Font and font.path and font.path ~= "" then
-            item.font_func = function(size)
-                -- Font:getFace 是冒号方法，必须冒号调用（self 须为 Font 模块表）。
-                local okf, face = pcall(function()
-                    return Font:getFace(font.path, size or 20)
-                end)
-                return okf and face or nil
-            end
-        end
+        item.font_func = build_font_func(font)
         items[#items + 1] = item
     end
     if #fonts == 0 then
         items[#items + 1] = { text = _("（未读到本地字体列表）"), enabled = false }
     end
-    -- 字体列表已用自身字体渲染，所见即所得，无需额外预览入口。
     return items
 end
 
@@ -1402,6 +1617,69 @@ end
 --   格式解析，我们只需把它的“已转换结果”再打包成 EPUB。
 ------------------------------------------------------------------------
 
+-- .epub 源「直接解析重排版」：按 OPF spine 逐章解析源文件，重新生成 EPUB。
+-- 与 DOM 路径相比，完全不受 KOReader 字号/字体/分页影响，内容 100% 保留。
+-- 返回 true 表示已接管本次转换；false 表示解析失败、调用方回退 DOM 路径。
+function TXT2EPUB:_convert_epub_direct(file, doc_api)
+    local lfs = require("libs/libkoreader-lfs")
+    local out_dir = (file and util.dirname(file)) or (lfs.currentdir() or "/")
+    local base = util.basename(file):gsub("%.[^.]+$", "")
+    local out_path = util.joinPath(out_dir, self:_output_name(base, ".epub"))
+    self:_set_log(file or out_path)
+    self:_maintain_log(file or out_path)
+
+    local chapters, perr, etitle = EPUB.parse(file)
+    if not chapters then
+        self:_log("EPUB 直接解析失败：" .. tostring(perr))
+        return false
+    end
+    local nch = #chapters
+    if nch == 0 then
+        self:_log("EPUB 直接解析得到 0 章，回退 DOM")
+        return false
+    end
+    self:_log("== 开始 EPUB 直接解析转换（绕开 DOM），源：" .. tostring(file))
+    self:_log(string.format("直接解析：按 OPF spine 得到 %d 章，书名=%s", nch, tostring(etitle or base)))
+
+    local opts = {
+        indent = self:get_indent(),
+        style = self:_style_for_export(),
+        book_title = (etitle and etitle ~= "") and etitle or base,
+        uid = "urn:uuid:" .. Converter.gen_uid(),
+        modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        title_page = true,  -- 固定 px 文字封面 + 底部声明，整页不缩放
+    }
+    self:_open_progress(nil, "build")
+    self:_async_run(
+        function()
+            self._in_async = true
+            local ok, count = Converter.build_epub_from_chapters(chapters, opts.book_title, out_path, opts, {
+                on_yield = function() if self._in_async then coroutine.yield() end end,
+                on_progress = function(i)
+                    self._progress_i = i
+                    self._progress_total = nch
+                    if i % 25 == 0 then self:_log(string.format("写入进度：%d / %d 章", i, nch)) end
+                end,
+            })
+            self._in_async = false
+            if not ok then error("EPUB 直接生成失败") end
+            return count
+        end,
+        function(err)
+            self._in_async = false
+            self:_close_progress()
+            UIManager:show(InfoMessage:new{ text = self:_friendly_error(err) })
+        end,
+        function(count)
+            self:_close_progress()
+            self:_log(string.format("EPUB 直接生成成功，共 %d 章：%s", count or nch, out_path))
+            self:_notify_converted(out_path,
+                string.format(_("✓ 转换完成：共 %d 章\n已保存：\n%s"), count or nch, out_path))
+        end
+    )
+    return true
+end
+
 -- 从真实 KOReader 文档对象适配出 converter 需要的抽象接口（doc_api）。
 -- 所有 KOReader 专属调用都收敛在这里，并用 pcall 守护，确保任一接口缺失都不会 panic。
 function TXT2EPUB:_build_doc_api(doc)
@@ -1510,6 +1788,15 @@ end
 function TXT2EPUB:_convert_document(doc, file)
     local doc_api = self:_build_doc_api(doc)
     local src_ext = file and self:file_ext(file) or nil
+    -- .epub 源走直接解析：绕开 KOReader DOM 提取，彻底避免字号/字体/分页导致的
+    -- xpointer 区间错乱（真机「只到第五章标题」截断、正文重复、封面缩放）。
+    -- 直接按 OPF spine 解析源文件，内容 100% 保留，字体/排版按当前设置烘焙。
+    if src_ext == ".epub" then
+        local ok = self:_convert_epub_direct(file, doc_api)
+        if ok then return end
+        -- 直接解析失败（损坏/非标准 EPUB）时回退到 DOM 路径
+        self:_log(".epub 直接解析失败，回退通用 DOM 路径")
+    end
     -- 标记源为 .epub（去重书名页用）
     doc_api.from_epub = (src_ext == ".epub")
     local base = (doc_api.title and doc_api.title ~= "") and doc_api.title
@@ -1569,7 +1856,7 @@ end
 function TXT2EPUB:_do_convert_document(doc_api, out_path, base)
     local opts = {
         indent = self:get_indent(),
-        style = self:get_style(),
+        style = self:_style_for_export(),
         book_title = base,
         uid = "urn:uuid:" .. Converter.gen_uid(),
         modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
@@ -1915,7 +2202,7 @@ end
 function TXT2EPUB:_do_convert(file, out_path, base, single, total)
     local opts = {
         indent = self:get_indent(),
-        style = self:get_style(),
+        style = self:_style_for_export(),
         book_title = base,
         uid = "urn:uuid:" .. Converter.gen_uid(),
         modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
@@ -1970,7 +2257,7 @@ end
 function TXT2EPUB:_do_convert_indent(file, out_path, base, total)
     local opts = {
         indent = self:get_indent(),
-        style = self:get_style(),
+        style = self:_style_for_export(),
         book_title = base,
         uid = "urn:uuid:" .. Converter.gen_uid(),
         modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
@@ -2046,7 +2333,7 @@ end
 function TXT2EPUB:_do_convert_rtf(file, out_path, base)
     local opts = {
         indent = self:get_indent(),
-        style = self:get_style(),
+        style = self:_style_for_export(),
         book_title = base,
         uid = "urn:uuid:" .. Converter.gen_uid(),
         modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
@@ -2110,7 +2397,7 @@ end
 function TXT2EPUB:_do_convert_docx(file, out_path, base)
     local opts = {
         indent = self:get_indent(),
-        style = self:get_style(),
+        style = self:_style_for_export(),
         book_title = base,
         uid = "urn:uuid:" .. Converter.gen_uid(),
         modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
@@ -2199,7 +2486,7 @@ end
 function TXT2EPUB:_do_convert_markup(file, out_path, base)
     local opts = {
         indent = self:get_indent(),
-        style = self:get_style(),
+        style = self:_style_for_export(),
         book_title = base,
         uid = "urn:uuid:" .. Converter.gen_uid(),
         modified = os.date("!%Y-%m-%dT%H:%M:%SZ"),
@@ -2233,6 +2520,109 @@ function TXT2EPUB:_do_convert_markup(file, out_path, base)
     self:_set_progress(count, nil)
     self:_log("EPUB 生成成功（标记文档），共 " .. count .. " 章：" .. out_path)
     return { count = count }
+end
+
+------------------------------------------------------------------------
+-- AZW3 子功能：EPUB → Kindle AZW3(KF8)
+--   · 输入仅限 .epub；非 EPUB 明确提示先用「转换EPUB」生成 EPUB 后再转。
+--   · v3.4：样式一律沿用源 EPUB 自带（含字体/封面），要换样式请先改 EPUB 本身。
+--     唯一引擎 boko；仅当源无作者时流式补写 txt2epub。
+--   · 日志与 EPUB 转换共用同一份 .txt2epub.log（单一日志）。
+------------------------------------------------------------------------
+
+function TXT2EPUB:convert_azw3(start_file)
+    local file = start_file or self:_current_file()
+
+    -- 没有已打开文档且未指定文件：打开文件选择器，仅显示 .epub
+    if not file or file == "" then
+        local PathChooser = require("ui/widget/pathchooser")
+        local pc = PathChooser:new{
+            select_file = true,
+            file_filter = function(f) return f:lower():match("%.epub$") ~= nil end,
+            onConfirm = function(path)
+                UIManager:close(pc)
+                self:convert_azw3(path)
+            end,
+        }
+        UIManager:show(pc)
+        return
+    end
+
+    -- 输入类型校验：AZW3 子功能只吃 .epub
+    local ext = file:match("%.([^.]+)$")
+    local ext_lower = ext and ext:lower() or ""
+    if ext_lower ~= "epub" then
+        UIManager:show(InfoMessage:new{
+            text = _("AZW3 转换仅支持 EPUB 文件。\n")
+                .. _("当前格式：") .. (ext or "未知") .. "\n"
+                .. _("请先用菜单「转换EPUB」把该文件转成 .epub，再回到本功能转换。\n")
+                .. _("当前文件：") .. file,
+            timeout = 8,
+        })
+        return
+    end
+
+    self:_set_log(file)
+    self:_maintain_log(file)
+    self:_log("== 开始 AZW3 转换（EPUB → AZW3），源文件：" .. tostring(file))
+
+    local out_path = (file:gsub("%.[^.]+$", "")) .. ".azw3"
+
+    local function do_convert()
+        self:_safe(function()
+            -- v3.4：唯一引擎 boko；样式一律沿用源 EPUB 自带，不再提供字体覆盖/样式来源。
+            if not boko_ready(function(m) self:_log(m) end) then
+                error("内置转换器 boko 不可用，无法转换 AZW3（请确认插件 bin/boko 存在且有执行权限）")
+            end
+            self:_log("使用内置 boko 转换（EPUB → AZW3，沿用源 EPUB 样式）")
+
+            local source = file
+            -- 智能跳过 reskin：源已有作者且无需改样式时，boko 直接用源文件，省去整本书的
+            -- 读取/重写（实测 1500 章 9MB 书：从 15s/40MB 降为 0 开销）。
+            -- 仅在"源无有效作者需补 txt2epub"时才做一次流式 reskin。
+            if EPUBReskin.needs_reskin(file, { author_fallback = "txt2epub" }) then
+                local skinned = azw3_tmpdir() .. "/txt2epub_azw3_reskin.epub"
+                local rok, rerr = EPUBReskin.reskin(file, skinned, {
+                    author_fallback = "txt2epub",  -- 无作者时作者字段写 txt2epub
+                })
+                if rok then
+                    source = skinned
+                    self:_log("源无作者，已流式补作者 txt2epub（样式仍沿用源 EPUB）")
+                else
+                    self:_log("补作者失败，直接用源文件：" .. tostring(rerr))
+                    source = file
+                end
+            else
+                self:_log("源已有作者且无需改样式，直接用源文件（跳过 reskin）")
+            end
+
+            local ok, berr = boko_convert(source, out_path, function(m) self:_log(m) end)
+            if not ok then error("boko 转换失败：" .. tostring(berr)) end
+            self:_log("boko 转换成功：" .. out_path)
+
+            local fsz = io.open(out_path, "rb")
+            local final_size = fsz and fsz:seek("end") or 0
+            if fsz then fsz:close() end
+            self:_log("输出：" .. out_path .. "（" .. tostring(final_size) .. " 字节，引擎：boko）")
+            self:_log("== AZW3 转换成功（引擎：boko）==")
+
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("✓ AZW3 转换完成\n引擎：boko（完整转换）\n样式：沿用源 EPUB\n已保存：\n%s"), out_path),
+                timeout = 6,
+            })
+        end, "AZW3 转换")
+    end
+
+    if file_exists(out_path) then
+        UIManager:show(ConfirmBox:new{
+            text = _("输出文件已存在，是否覆盖？\n") .. out_path,
+            ok_text = _("覆盖"),
+            cancel_text = _("取消"),
+            ok_callback = do_convert,
+        })
+    else
+        do_convert()
+    end
 end
 
 return TXT2EPUB

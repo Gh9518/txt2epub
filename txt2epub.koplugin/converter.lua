@@ -1652,7 +1652,19 @@ function Converter.build_title_page_css(style, use_image, book_title)
     local s = Converter.resolve_style(style)
     local title_font
     if s.font_title and s.font_title ~= "" then
-        title_font = string.format('  font-family: "%s", serif;\n', s.font_title:gsub('["\\]', ""))
+        local parts = {}
+        for name in (tostring(s.font_title) .. ","):gmatch("([^,]+),") do
+            name = name:gsub("^%s+", ""):gsub("%s+$", ""):gsub('["\\]', "")
+            if name ~= "" and name:lower() ~= "serif" then
+                parts[#parts + 1] = string.format('"%s"', name)
+            end
+        end
+        if #parts == 0 then
+            title_font = "  font-family: serif;\n"
+        else
+            parts[#parts + 1] = "serif"
+            title_font = "  font-family: " .. table.concat(parts, ", ") .. ";\n"
+        end
     else
         title_font = "  font-family: serif;\n"
     end
@@ -1687,14 +1699,22 @@ function Converter.build_title_page_css(style, use_image, book_title)
 }
 ]]
     end
-    -- CSS 文字封面：整页式书籍封面 + 全固定 px（不随字号缩放、不分页）。
-    -- 垂直布局按真机建议：书名区落在页面上部约 1/3（padding-top 撑开），
-    -- 署名区落在下部约 1/4（margin-top 推下），中间留白即书封面呼吸感。
-    -- 书名字号按字数自适应（cover_title_font_size），作者/声明固定 46px。
-    -- 全部固定 px，整块总高约 470px（<常见页高），任何字号缩放都恒定、不分页。
+    -- CSS 文字封面：整页式书籍封面 + 全固定 px。
+    -- 【固定大小·继承隔离】body 全局带 letter-spacing:0.3em、font-size:120% 等相对单位，
+    --   封面若有元素未显式声明，会继承这些 em/% 而随用户字号缩放（标题"跟着变"的根因）。
+    --   故 .cover-body 用 font-size:16px + letter-spacing:0 做继承隔离，
+    --   把封面从 body 的相对单位里彻底摘出来；封面内一切尺寸都是烘焙好的固定 px，
+    --   调大/调小正文字号时封面保持固定大小、不分页。
+    -- 【垂直预算】padding-top 60 + margin-top 550（声明落在页面约 550px 位置），
+    --   整块约 915px；配合 page-break 双锁 + px 不随字号缩放，放大缩小都不分页。
+    -- 书名字号按字数自适应（cover_title_font_size），作者/声明固定 46px、声明黑色。
     return [[
-/* 封面页（整页式书籍封面，全固定 px，字号缩放不影响、不分页） */
+/* 封面页（整页式书籍封面，继承隔离 + 全固定 px，字号缩放不影响、不分页） */
 .cover-body {
+  /* 继承隔离：切断 body 的 em/% 相对单位渗透，封面尺寸恒定、不随正文字号缩放 */
+  font-size: 16px;
+  letter-spacing: 0;
+  line-height: 1;
   page-break-inside: avoid;
   page-break-after: always;
   margin: 0;
@@ -1706,8 +1726,8 @@ function Converter.build_title_page_css(style, use_image, book_title)
   /* 整页铺开：无小卡片边框，固定 padding 不随字号 */
   width: 100%;
   margin: 0;
-  /* padding-top 把书名区推到页面上部约 1/3；越大越靠下（200px 档） */
-  padding: 200px 20px 28px 20px;
+  /* padding-top 把书名区推到页面上部；收紧到 60px 控总高、防缩放分页 */
+  padding: 60px 20px 20px 20px;
 }
 .cover-top {
   text-align: center;
@@ -1737,15 +1757,14 @@ function Converter.build_title_page_css(style, use_image, book_title)
   word-break: break-word;
 }
 .cover-bottom {
-  /* 固定 margin 把署名推到页面下部约 1/4：书名在上、署名在下，中间留白即封面感。
-     想让署名再高/再低，只改这个 px 值（越大越靠下）；别改用 em，会随字号缩放分页。
-     550px 档位：署名靠近下部 1/4。 */
+  /* 声明区落在页面约 550px 位置：固定 margin，不随正文字号缩放。
+     只用固定 px，别改用 em/%；px 在 crengine 中不受 Font Size 影响。 */
   margin-top: 550px;
   text-align: center;
 }
 .cover-author {
   text-align: center;
-  color: #333;
+  color: #000;
   font-size: 46px;
   font-weight: bold;
   line-height: 1.3;
@@ -1755,7 +1774,7 @@ function Converter.build_title_page_css(style, use_image, book_title)
 }
 .cover-subtitle {
   text-align: center;
-  color: #888;
+  color: #000;
   font-size: 46px;
   line-height: 1.3;
   letter-spacing: 2px;
@@ -1831,9 +1850,20 @@ function Converter.build_style_css(opts)
     local s = Converter.resolve_style(opts.style)
 
     -- 三类字体 CSS 声明：font-body 正文、font-title 标题/书名页、font-toc 目录。
+    -- fam 可能是逗号分隔的多个候选名（同一字体的族名/全名/PostScript 名），
+    -- Kindle 原生 fonts/ 目录按内部真实名匹配，多候选可显著提高命中率。
     local function family_decl(fam)
         if fam and fam ~= "" then
-            return string.format('  font-family: "%s", serif;\n', fam:gsub('["\\]', ""))
+            local parts = {}
+            for name in (tostring(fam) .. ","):gmatch("([^,]+),") do
+                name = name:gsub("^%s+", ""):gsub("%s+$", ""):gsub('["\\]', "")
+                if name ~= "" and name:lower() ~= "serif" then
+                    parts[#parts + 1] = string.format('"%s"', name)
+                end
+            end
+            if #parts == 0 then return "  font-family: serif;\n" end
+            parts[#parts + 1] = "serif"
+            return "  font-family: " .. table.concat(parts, ", ") .. ";\n"
         end
         return "  font-family: serif;\n"
     end
@@ -2452,6 +2482,83 @@ function Converter.build_epub_streaming(line_iter, kind, arg, book_title, out_pa
     zip:close()
     collectgarbage("collect")  -- 构建结束整体回收，及时把内存还给系统
     return true, #toc, empty
+end
+
+------------------------------------------------------------------------
+-- 9c-2. 从已解析的章节表直接生成 EPUB（EPUB → EPUB 重排版用）。
+--   背景：.epub 源若走「通用文档转换」的 KOReader DOM 提取路径
+--   （getHTMLFromXPointers），会受阅读器字号/字体/分页影响，xpointer 区间
+--   错乱导致末章正文截断（真机「只到第五章标题」）、内容重复、封面缩放。
+--   本函数直接吃 EPUB.parse() 按 spine 解析出的 {title, paras, level} 章节，
+--   完全绕开 DOM，内容按源文件 100% 保留，可离线验证。
+--   chapters : { {title=..., paras={段落...}, level=...}, ... }
+--   opts     : { indent, style, book_title, uid, modified }
+--   hooks    : { on_yield, on_progress }
+------------------------------------------------------------------------
+function Converter.build_epub_from_chapters(chapters, book_title, out_path, opts, hooks)
+    opts = opts or {}
+    local uid = opts.uid or ("urn:uuid:" .. Converter.gen_uid())
+    local modified = opts.modified or os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local MAX_CHAPTER_BYTES = 256 * 1024
+    local XHTML_PARA_OVERHEAD = 64
+
+    local zip = ZipWriter:new(out_path)
+    zip:add("mimetype", "application/epub+zip")
+    local toc = {}
+    local i = 0
+
+    local function emit(title, paras, level)
+        level = level or 0
+        paras = expand_long_paras(paras, MAX_CHAPTER_BYTES, 64 * 1024)
+        i = i + 1
+        local approx = 0
+        for k = 1, #paras do approx = approx + #paras[k] + XHTML_PARA_OVERHEAD end
+        if approx > MAX_CHAPTER_BYTES and #paras > 1 then
+            local chunk, size, part = {}, 0, 1
+            local function flush_part()
+                if #chunk == 0 then return end
+                local t = (part == 1) and title or (title .. "（" .. part .. "）")
+                local px = Converter.build_chapter_xhtml(t, chunk, opts.indent, level, opts.style)
+                local fname = string.format("OEBPS/chapter_%04d%s.xhtml", i, (part == 1) and "" or ("_" .. part))
+                zip:add(fname, px)
+                toc[#toc + 1] = { file = fname, title = t, level = level, toc = true }
+                part = part + 1; chunk = {}; size = 0
+                if hooks and type(hooks.on_yield) == "function" then hooks.on_yield() end
+                if hooks and type(hooks.on_progress) == "function" then hooks.on_progress(i, nil) end
+                if i % 5 == 0 then collectgarbage("collect") end
+            end
+            for _, p in ipairs(paras) do
+                local cost = #p + XHTML_PARA_OVERHEAD
+                if size > 0 and size + cost > MAX_CHAPTER_BYTES then flush_part() end
+                chunk[#chunk + 1] = p; size = size + cost
+            end
+            flush_part()
+        else
+            local xhtml = Converter.build_chapter_xhtml(title, paras, opts.indent, level, opts.style)
+            local fname = string.format("OEBPS/chapter_%04d.xhtml", i)
+            zip:add(fname, xhtml)
+            toc[#toc + 1] = { file = fname, title = title, level = level, toc = true }
+            if hooks and type(hooks.on_yield) == "function" then hooks.on_yield() end
+            if hooks and type(hooks.on_progress) == "function" then hooks.on_progress(i, nil) end
+            if i % 5 == 0 then collectgarbage("collect") end
+        end
+    end
+
+    for _, ch in ipairs(chapters or {}) do
+        emit(ch.title or book_title, ch.paras or {}, ch.level or 0)
+    end
+    if #toc == 0 then emit(book_title, {}, 0) end
+
+    local toc_for_nav = {}
+    for _, e in ipairs(toc) do
+        if e.toc ~= false then toc_for_nav[#toc_for_nav + 1] = e end
+    end
+    local nested = Converter.nest_toc(toc_for_nav)
+    Converter.write_epub_tail(zip, opts, book_title, nested, toc, uid, modified)
+    zip:add("META-INF/container.xml", Converter.build_container())
+    zip:close()
+    collectgarbage("collect")
+    return true, #toc
 end
 
 ------------------------------------------------------------------------
