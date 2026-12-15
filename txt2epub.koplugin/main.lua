@@ -1327,8 +1327,15 @@ end
 -- 现改为：仅当进度框已存在时才做节流判断，首次调用必定创建。
 function TXT2EPUB:_set_progress(i, total, stage)
     if self._progress then
-        -- 节流：已存在进度框时，仅当跨过阈值或到末尾才重绘，避免每章一闪
+        -- 节流：仅在已存在进度框时判断，首帧（_progress_last=nil）必定创建。
         if total and total > 0 then
+            -- 小文件（≤30 章）：转换通常 1~2 秒完成。逐章重绘会让墨水屏在短时间内
+            -- 连刷多帧、留下残影（真机反馈"重影刺眼"）。这类文件只保留起始帧，
+            -- 中间与末尾帧都不重绘，收尾由 on_done 的 _close_progress 直接关框。
+            if total <= 30 then
+                return
+            end
+            -- 大文件：约每 50 分之一重绘一次，到末尾必刷到 100%。
             local step = math.max(1, math.floor(total / 50))
             if i ~= total and self._progress_last and (i - self._progress_last) < step then
                 return
