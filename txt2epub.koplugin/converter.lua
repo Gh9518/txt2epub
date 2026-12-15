@@ -1850,8 +1850,7 @@ function Converter.build_style_css(opts)
     local s = Converter.resolve_style(opts.style)
 
     -- 三类字体 CSS 声明：font-body 正文、font-title 标题/书名页、font-toc 目录。
-    -- fam 可能是逗号分隔的多个候选名（同一字体的族名/全名/PostScript 名），
-    -- Kindle 原生 fonts/ 目录按内部真实名匹配，多候选可显著提高命中率。
+    -- fam 为排版设置里选中的规范字体名；这里兼容逗号分隔写法，逐个输出并保证 serif 兜底。
     local function family_decl(fam)
         if fam and fam ~= "" then
             local parts = {}

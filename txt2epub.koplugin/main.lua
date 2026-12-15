@@ -488,89 +488,25 @@ function TXT2EPUB:get_fonts()
     }
 end
 
--- 把某一类选中字体名展开成 CSS font-family 候选串。
--- 背景：用户在样式设置里「选择」字体后，保存的是 KOReader 字体列表里的 face.name
---   （常见为 PostScript 名，如 FZLiBian-S02）。而 Kindle 原生 fonts/ 目录按字体的
---   「内部真实名」匹配（族名/全名/PostScript 名），两者往往不一致，只写选中名会匹配不到
---   而回退默认字体。这里把该字体所有能拿到的名字都写进候选，让 Kindle 逐个匹配：
---     1) 选中名本身（KOReader 可识别，放首位）
---     2) name table 的族名(1)/全名(4)/PostScript(6)——aliases
---     3) 字体文件名（去扩展名，如 FZlibian_GBK）及其去版本/编码后缀的基名
---     4) 从选中名派生的基名（FZLiBian-S02 → FZLiBian）
--- 全程只写 CSS font-family，不内嵌字体文件；任一步失败都能安全降级。
+-- 把选中的字体写成规范的单个 CSS font-family 名。
+-- 字体由用户在「排版设置」里选择，保存的是 KOReader 字体族名（face.name）。
+-- 只写这一个规范名：候选越多越容易混入乱码名/广告名，且实测（见 docs）裸候选名
+-- 并不能让 Kindle 原生 fonts/ 匹配；保持单一名字最稳、CSS 也最干净。
+-- 仅做最小清洗：去特殊字符、压缩空白、剔除广告后缀与乱码名，失败安全降级为空。
 function TXT2EPUB:_font_css_names(kind)
     local name = self:get_font(kind)
     if name == "" then return "" end
-    local list = self:get_font_list()
-
-    local seen, parts = {}, {}
-    local function add(v)
-        if type(v) ~= "string" then return end
-        v = v:gsub('["\\,;]', ""):gsub("%s+", " ")
-        v = v:match("^%s*(.-)%s*$") or ""
-        -- 日志实证（txt2epub.log）：部分字体的 name table 被字体厂商塞了广告后缀，
-        --   甚至读到乱码，如 "??????????ID?wanshuma?"、
-        --   "汉仪南宫体 微信公众号：数码迷（ID：wanshuma）"。这类名字 Kindle 永远
-        --   匹配不到，还会挤占首选候选位。统一清洗：先砍广告尾巴，再跳过多问号乱码名。
-        v = v:gsub("%s*微信公众号.*$", "")
-        v = v:gsub("%s*[（(]%s*[Ii][Dd]%s*[：:].*$", "")
-        v = v:match("^%s*(.-)%s*$") or ""
-        if v == "" then return end
-        local qcount = select(2, v:gsub("%?", ""))
-        if qcount >= 2 then return end  -- 正常字体名不含问号；>=2 视为乱码
-        if not seen[v] then seen[v] = true; parts[#parts + 1] = v end
-    end
-
-    -- 1) 选中名放首位（KOReader 自身可识别）。
-    add(name)
-
-    -- 2) 定位字体项：先精确匹配，再大小写/分隔符无关的模糊匹配
-    --    （如选中 FZLiBian-S02、列表名为 FZlibian_GBK 时仍可关联）。
-    local found
-    for _, f in ipairs(list) do
-        if f.name == name then found = f; break end
-    end
-    if not found then
-        -- 归一化：小写、去分隔符，并剥离版本/编码后缀（S02 / GBK / Regular 等），
-        -- 使 FZLiBian-S02 与 FZlibian_GBK 能关联为同一字体。
-        local function norm(s)
-            local v = tostring(s or ""):lower():gsub("[-_%s]", "")
-            v = v:gsub("s%d+", ""):gsub("gbk", ""):gsub("regular", "")
-            return v
-        end
-        local nn = norm(name)
-        for _, f in ipairs(list) do
-            if norm(f.name) == nn
-                or (f.path and norm(f.path:match("([^/\\]+)%.[^.]+$") or "") == nn) then
-                found = f; break
-            end
-        end
-    end
-
-    if found then
-        -- 3) name table 里的所有真实名。
-        for _, a in ipairs(found.aliases or {}) do add(a) end
-        -- 4) 字体文件名（Kindle fonts/ 目录按文件名也能命中部分固件）。
-        if type(found.path) == "string" and found.path ~= "" then
-            local base = found.path:match("([^/\\]+)%.[^.]+$")
-            if base then
-                add(base)
-                add(base:gsub("%-S%d+$", ""):gsub("_?[Gg][Bb][Kk]$", ""))
-            end
-        end
-    end
-
-    -- 5) 从选中名本身派生基名（FZLiBian-S02 → FZLiBian）作为兜底。
-    local stem = name:gsub("%-S%d+$", ""):gsub("_?[Gg][Bb][Kk]$", "")
-    add(stem)
-
-    self:_log(string.format("[字体] %s: 选中=%s 命中字体=%s 候选=%s", kind, name,
-        tostring(found and found.name or "无"), table.concat(parts, " | ")))
-    return table.concat(parts, ",")
+    name = name:gsub('["\\]', ""):gsub("[,;]", " "):gsub("%s+", " ")
+    name = name:gsub("%s*微信公众号.*$", "")
+    name = name:gsub("%s*[（(]%s*[Ii][Dd]%s*[：:].*$", "")
+    name = name:match("^%s*(.-)%s*$") or ""
+    -- 日志实证（txt2epub.log）：乱码名形如 "??????????ID?wanshuma?"，正常字体名不含问号。
+    if select(2, name:gsub("%?", "")) >= 2 then return "" end
+    self:_log(string.format("[字体] %s: %s", kind, name))
+    return name
 end
 
--- 生成 EPUB/AZW3 用的样式：在普通 get_style() 基础上，把三类正文字体名展开为多候选名。
--- 仅在真正导出时调用（get_font_list 会扫描字体目录，避免菜单展示路径卡顿）。
+-- 生成导出用样式：在 get_style() 基础上，把三类字体名规范为单个名字（不扫描字体目录）。
 function TXT2EPUB:_style_for_export()
     local s = self:get_style()
     s.font_title = self:_font_css_names("title")
@@ -682,31 +618,9 @@ function TXT2EPUB:get_font_list()
                         seen[fam] = true
                         -- name：英文族名，作为存储值与 CSS font-family（系统可识别）
                         -- display：本地化显示名（中文界面→中文名 + 样式），仅用于菜单展示
-                        -- aliases：同一字体在 name table 里的族名/全名/PostScript 名，
-                        --   写进 CSS font-family 候选列表，供 Kindle 原生 fonts/ 目录按真实名匹配。
-                        local aliases = {}
-                        local function add_alias(v)
-                            if type(v) == "string" and v ~= "" and v ~= fam then
-                                local clean = v:gsub('["\\,;]', ""):gsub("%s+", " ")
-                                clean = clean:match("^%s*(.-)%s*$") or clean
-                                if clean ~= "" and clean ~= fam then
-                                    local dup = false
-                                    for _, a in ipairs(aliases) do if a == clean then dup = true break end end
-                                    if not dup then aliases[#aliases + 1] = clean end
-                                end
-                            end
-                        end
-                        if type(face.names) == "table" then
-                            for _, nameentry in pairs(face.names) do
-                                if type(nameentry) == "table" then
-                                    add_alias(nameentry[1])   -- 1 = Family
-                                    add_alias(nameentry[4])   -- 4 = Full name
-                                    add_alias(nameentry[6])   -- 6 = PostScript name
-                                end
-                            end
-                        end
+                        -- path：字体文件路径，用于预览渲染
                         out[#out + 1] = { name = fam, display = self:_font_display(fam, face, lang),
-                                          path = p, aliases = aliases }
+                                          path = p }
                     end
                 end
             end
